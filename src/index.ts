@@ -15,6 +15,11 @@ const PKT_INFO = 0x05;
 const STREAM_TCP = 0x01;
 const BUFFER_SIZE = 128;
 
+// Cloudflare limits simultaneous outbound connections that are still
+// establishing. Established sockets no longer count toward that limit.
+// Keep one slot free; this is NOT a cap on established TCP streams.
+const MAX_CONNECTING_SOCKETS = 5;
+
 function makeContinuePacket(streamId: number, remaining: number): Uint8Array {
   const buf = new ArrayBuffer(9);
   const view = new DataView(buf);
@@ -54,18 +59,34 @@ export default {
 
     const streams = new Map<number, StreamEntry>();
     const decoder = new TextDecoder();
+    let connectingSockets = 0;
 
-    // Send initial Wisp v1 CONTINUE packet on stream 0
     server.send(makeContinuePacket(0, BUFFER_SIZE));
 
-    const closeStream = (streamId: number, reason = 0x01) => {
+    const sendClose = (streamId: number, reason: number) => {
+      try {
+        if (server.readyState === WebSocket.OPEN) {
+          server.send(makeClosePacket(streamId, reason));
+        }
+      } catch {}
+    };
+
+    const closeStream = (
+      streamId: number,
+      reason = 0x01,
+      notifyClient = true
+    ) => {
       const entry = streams.get(streamId);
       if (!entry || entry.closed) return;
+
       entry.closed = true;
       streams.delete(streamId);
-      try { entry.writer.close(); } catch {}
-      try { entry.socket.close(); } catch {}
-      try { server.send(makeClosePacket(streamId, reason)); } catch {}
+
+      // Force-close both directions without waiting for a graceful flush.
+      try { void entry.writer.abort().catch(() => {}); } catch {}
+      try { void entry.socket.close().catch(() => {}); } catch {}
+
+      if (notifyClient) sendClose(streamId, reason);
     };
 
     server.addEventListener("message", async (event: MessageEvent) => {
@@ -77,51 +98,84 @@ export default {
       const packetType = view.getUint8(0);
       const streamId = view.getUint32(1, true);
 
-      // Handle Wisp v2 client INFO probe gracefully
       if (packetType === PKT_INFO) {
-        server.send(makeContinuePacket(0, BUFFER_SIZE));
+        try {
+          server.send(makeContinuePacket(0, BUFFER_SIZE));
+        } catch {}
         return;
       }
 
       if (packetType === PKT_CONNECT) {
-        if (bytes.byteLength < 8) return;
+        if (bytes.byteLength < 8 || streams.has(streamId)) {
+          sendClose(streamId, 0x03);
+          return;
+        }
+
         const streamType = view.getUint8(5);
         const port = view.getUint16(6, true);
         const hostname = decoder.decode(bytes.subarray(8));
 
+        // Reject UDP and all unsupported stream types immediately.
         if (streamType !== STREAM_TCP || !hostname || !port) {
-          server.send(makeClosePacket(streamId, 0x03));
+          sendClose(streamId, 0x03);
           return;
         }
 
-        try {
-          const socket = connect({ hostname, port });
-          const writer = socket.writable.getWriter();
-          streams.set(streamId, { writer, socket, closed: false });
+        // Reject excess handshakes promptly instead of queueing them in-runtime.
+        if (connectingSockets >= MAX_CONNECTING_SOCKETS) {
+          sendClose(streamId, 0x03);
+          return;
+        }
 
-          // Acknowledge stream creation with buffer credits
+        connectingSockets++;
+        let socket: Socket | undefined;
+        let entry: StreamEntry | undefined;
+
+        try {
+          socket = connect({ hostname, port });
+          const writer = socket.writable.getWriter();
+          entry = { writer, socket, closed: false };
+          streams.set(streamId, entry);
+
+          // connect() can return before the TCP handshake completes.
+          // Await opened so asynchronous destination/runtime errors are caught.
+          await socket.opened;
+
+          // The client may close the stream while its handshake is pending.
+          if (entry.closed || streams.get(streamId) !== entry) return;
+
           server.send(makeContinuePacket(streamId, BUFFER_SIZE));
 
-          // Pipe TCP socket reads back to the Wisp client
+          // Pipe TCP socket reads back to the Wisp client.
           (async () => {
-            const reader = socket.readable.getReader();
+            let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
             try {
+              reader = socket!.readable.getReader();
               while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
+                if (entry!.closed || streams.get(streamId) !== entry) break;
                 if (value && value.byteLength > 0) {
                   server.send(makeDataPacket(streamId, value));
                 }
               }
-              closeStream(streamId, 0x02);
+              if (!entry!.closed) closeStream(streamId, 0x02);
             } catch {
-              closeStream(streamId, 0x04);
+              if (!entry!.closed) closeStream(streamId, 0x04);
             } finally {
-              try { reader.releaseLock(); } catch {}
+              try { reader?.releaseLock(); } catch {}
             }
           })();
         } catch {
-          server.send(makeClosePacket(streamId, 0x04));
+          // A blocked destination or failed TCP handshake closes only this stream.
+          if (entry && !entry.closed) {
+            closeStream(streamId, 0x04);
+          } else if (!entry) {
+            try { void socket?.close().catch(() => {}); } catch {}
+            sendClose(streamId, 0x04);
+          }
+        } finally {
+          connectingSockets--;
         }
         return;
       }
@@ -129,23 +183,27 @@ export default {
       if (packetType === PKT_DATA) {
         const entry = streams.get(streamId);
         if (!entry || entry.closed) return;
+
         try {
           await entry.writer.write(bytes.subarray(5));
-          server.send(makeContinuePacket(streamId, BUFFER_SIZE));
+          if (!entry.closed && streams.get(streamId) === entry) {
+            server.send(makeContinuePacket(streamId, BUFFER_SIZE));
+          }
         } catch {
-          closeStream(streamId, 0x04);
+          if (!entry.closed) closeStream(streamId, 0x04);
         }
         return;
       }
 
       if (packetType === PKT_CLOSE) {
-        closeStream(streamId, bytes.byteLength >= 6 ? view.getUint8(5) : 0x01);
+        // The peer already sent CLOSE; clean up without echoing another CLOSE.
+        closeStream(streamId, bytes.byteLength >= 6 ? view.getUint8(5) : 0x01, false);
       }
     });
 
     server.addEventListener("close", () => {
       for (const streamId of Array.from(streams.keys())) {
-        closeStream(streamId, 0x01);
+        closeStream(streamId, 0x01, false);
       }
     });
 

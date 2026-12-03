@@ -55,6 +55,10 @@ export default {
 
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
+    // Workers on compatibility dates >= 2026-03-17 deliver incoming
+    // binary WebSocket frames as Blob by default. Wisp parses ArrayBuffer.
+    // Set this before accept() so every Wisp packet reaches the parser.
+    server.binaryType = "arraybuffer";
     server.accept();
 
     const streams = new Map<number, StreamEntry>();

@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "wisp-backup",
+  "name": "wispcloud",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-02",
   "workers_dev": true

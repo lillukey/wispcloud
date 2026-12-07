@@ -1,8 +1,14 @@
 import { connect } from "cloudflare:sockets";
 
+interface OutboundConnection {
+  socket: Socket;
+  readable: ReadableStream<Uint8Array>;
+}
+
 interface StreamEntry {
   writer: WritableStreamDefaultWriter<Uint8Array>;
   socket: Socket;
+  readable: ReadableStream<Uint8Array>;
   closed: boolean;
 }
 
@@ -76,7 +82,7 @@ async function negotiateSocks5(
   hostname: string,
   port: number,
   env: Env
-): Promise<Socket> {
+): Promise<OutboundConnection> {
   const reader = socket.readable.getReader();
   const writer = socket.writable.getWriter();
   const readState: SocksReadBuffer = { remaining: new Uint8Array(0) };
@@ -184,15 +190,16 @@ async function negotiateSocks5(
     }
   }
 
-  // A stream read is allowed to return bytes beyond the requested reply.
-  // Replay those bytes before the socket's remaining readable stream.
+  // Keep the native Socket untouched. If a read consumed application bytes
+  // after the SOCKS5 reply, expose them through a separate readable stream.
+  let readable: ReadableStream<Uint8Array> = socket.readable;
   if (readState.remaining.byteLength > 0) {
     const buffered = readState.remaining;
     const originalReadable = socket.readable;
     let sourceReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     let replayBuffered = true;
 
-    const replayReadable = new ReadableStream<Uint8Array>({
+    readable = new ReadableStream<Uint8Array>({
       start() {
         sourceReader = originalReadable.getReader();
       },
@@ -222,16 +229,9 @@ async function negotiateSocks5(
         }
       }
     });
-
-    const socketWithBufferedReadable = Object.create(socket) as Socket;
-    Object.defineProperty(socketWithBufferedReadable, "readable", {
-      configurable: true,
-      value: replayReadable
-    });
-    return socketWithBufferedReadable;
   }
 
-  return socket;
+  return { socket, readable };
 }
 
 // Cloudflare's published anycast ranges for proxied hostnames.
@@ -439,7 +439,10 @@ async function resolveDnsAddresses(
   }
 }
 
-async function shouldUseSocks5First(hostname: string): Promise<boolean> {
+async function shouldUseSocks5First(
+  hostname: string,
+  signal?: AbortSignal
+): Promise<boolean> {
   if (isCloudflareAddress(hostname)) return true;
 
   // A syntactically valid non-Cloudflare IP literal needs no DNS lookup.
@@ -457,6 +460,9 @@ async function shouldUseSocks5First(hostname: string): Promise<boolean> {
     resolveDnsAddresses(normalizedHost, 1),
     resolveDnsAddresses(normalizedHost, 28)
   ]);
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+  }
   const isCloudflare = [...ipv4Addresses, ...ipv6Addresses]
     .some(address => isCloudflareAddress(address));
 
@@ -472,11 +478,44 @@ async function shouldUseSocks5First(hostname: string): Promise<boolean> {
   return isCloudflare;
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+  }
+}
+
+async function connectDirect(
+  hostname: string,
+  port: number,
+  signal?: AbortSignal
+): Promise<OutboundConnection> {
+  let socket: Socket | undefined;
+  const closeOnAbort = () => {
+    if (socket) void socket.close().catch(() => {});
+  };
+
+  signal?.addEventListener("abort", closeOnAbort, { once: true });
+  try {
+    throwIfAborted(signal);
+    socket = connect({ hostname, port }, { allowHalfOpen: true });
+    throwIfAborted(signal);
+    await socket.opened;
+    throwIfAborted(signal);
+    return { socket, readable: socket.readable };
+  } catch (error) {
+    try { await socket?.close(); } catch {}
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", closeOnAbort);
+  }
+}
+
 async function connectViaSocks5(
   hostname: string,
   port: number,
-  env: Env
-): Promise<Socket> {
+  env: Env,
+  signal?: AbortSignal
+): Promise<OutboundConnection> {
   const upstreamHost = String(env.UPSTREAM_HOST ?? "").trim();
   if (!upstreamHost) {
     throw new Error("UPSTREAM_HOST is required for SOCKS5 routing.");
@@ -493,19 +532,31 @@ async function connectViaSocks5(
   }
 
   let upstreamSocket: Socket | undefined;
+  const closeOnAbort = () => {
+    if (upstreamSocket) void upstreamSocket.close().catch(() => {});
+  };
+
+  signal?.addEventListener("abort", closeOnAbort, { once: true });
   try {
+    throwIfAborted(signal);
     upstreamSocket = connect(
       { hostname: upstreamHost, port: upstreamPort },
       { allowHalfOpen: true }
     );
+    throwIfAborted(signal);
     await upstreamSocket.opened;
-    return await negotiateSocks5(upstreamSocket, hostname, port, env);
+    throwIfAborted(signal);
+    const outbound = await negotiateSocks5(upstreamSocket, hostname, port, env);
+    throwIfAborted(signal);
+    return outbound;
   } catch (error) {
     try { await upstreamSocket?.close(); } catch {}
     throw new Error(
       `SOCKS5 upstream ${upstreamHost}:${upstreamPort} failed while connecting to ${hostname}:${port}.`,
       { cause: error }
     );
+  } finally {
+    signal?.removeEventListener("abort", closeOnAbort);
   }
 }
 
@@ -516,22 +567,21 @@ async function connectViaSocks5(
 async function createOutboundSocket(
   hostname: string,
   port: number,
-  env: Env
-): Promise<Socket> {
-  if (await shouldUseSocks5First(hostname)) {
-    return connectViaSocks5(hostname, port, env);
+  env: Env,
+  signal?: AbortSignal
+): Promise<OutboundConnection> {
+  if (await shouldUseSocks5First(hostname, signal)) {
+    return connectViaSocks5(hostname, port, env, signal);
   }
 
-  let directSocket: Socket | undefined;
+  throwIfAborted(signal);
   try {
-    directSocket = connect({ hostname, port }, { allowHalfOpen: true });
-    await directSocket.opened;
-    return directSocket;
+    return await connectDirect(hostname, port, signal);
   } catch (directError) {
-    try { await directSocket?.close(); } catch {}
+    if (signal?.aborted) throw directError;
 
     try {
-      return await connectViaSocks5(hostname, port, env);
+      return await connectViaSocks5(hostname, port, env, signal);
     } catch (fallbackError) {
       throw new Error(
         `Direct TCP connection to ${hostname}:${port} failed, and SOCKS5 fallback also failed.`,
@@ -543,8 +593,9 @@ async function createOutboundSocket(
 
 // Cloudflare limits simultaneous outbound connections that are still
 // establishing. Established sockets no longer count toward that limit.
-// Keep one slot free; this is NOT a cap on established TCP streams.
+// Per-WebSocket limits: cap handshakes separately from established streams.
 const MAX_CONNECTING_SOCKETS = 5;
+const MAX_ACTIVE_STREAMS_PER_CLIENT = 64;
 
 function makeContinuePacket(streamId: number, remaining: number): Uint8Array {
   const buf = new ArrayBuffer(9);
@@ -588,6 +639,7 @@ export default {
     server.accept();
 
     const streams = new Map<number, StreamEntry>();
+    const pendingConnections = new Map<number, AbortController>();
     const decoder = new TextDecoder();
     let connectingSockets = 0;
 
@@ -636,7 +688,11 @@ export default {
       }
 
       if (packetType === PKT_CONNECT) {
-        if (bytes.byteLength < 8 || streams.has(streamId)) {
+        if (
+          bytes.byteLength < 8 ||
+          streams.has(streamId) ||
+          pendingConnections.has(streamId)
+        ) {
           sendClose(streamId, 0x03);
           return;
         }
@@ -651,12 +707,17 @@ export default {
           return;
         }
 
-        // Reject excess handshakes promptly instead of queueing them in-runtime.
-        if (connectingSockets >= MAX_CONNECTING_SOCKETS) {
+        // Bound both pending handshakes and established streams per client.
+        if (
+          connectingSockets >= MAX_CONNECTING_SOCKETS ||
+          streams.size + pendingConnections.size >= MAX_ACTIVE_STREAMS_PER_CLIENT
+        ) {
           sendClose(streamId, 0x03);
           return;
         }
 
+        const connectionController = new AbortController();
+        pendingConnections.set(streamId, connectionController);
         connectingSockets++;
         let socket: Socket | undefined;
         let entry: StreamEntry | undefined;
@@ -664,10 +725,19 @@ export default {
         try {
           // Cloudflare destinations are routed through SOCKS5 first;
           // all other destinations retain direct-first with SOCKS5 fallback.
-          socket = await createOutboundSocket(hostname, port, env);
+          const outbound = await createOutboundSocket(
+            hostname,
+            port,
+            env,
+            connectionController.signal
+          );
+          socket = outbound.socket;
+          throwIfAborted(connectionController.signal);
+
           const writer = socket.writable.getWriter();
-          entry = { writer, socket, closed: false };
+          entry = { writer, socket, readable: outbound.readable, closed: false };
           streams.set(streamId, entry);
+          pendingConnections.delete(streamId);
 
           // connect() can return before the TCP handshake completes.
           // Await opened so asynchronous destination/runtime errors are caught.
@@ -682,7 +752,7 @@ export default {
           (async () => {
             let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
             try {
-              reader = socket!.readable.getReader();
+              reader = entry!.readable.getReader();
               while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
@@ -699,14 +769,19 @@ export default {
             }
           })();
         } catch {
-          // A blocked destination or failed TCP handshake closes only this stream.
-          if (entry && !entry.closed) {
+          // Client cancellation is not a connection failure and must not echo CLOSE.
+          if (connectionController.signal.aborted) {
+            try { void socket?.close().catch(() => {}); } catch {}
+          } else if (entry && !entry.closed) {
             closeStream(streamId, 0x04);
           } else if (!entry) {
             try { void socket?.close().catch(() => {}); } catch {}
             sendClose(streamId, 0x04);
           }
         } finally {
+          if (pendingConnections.get(streamId) === connectionController) {
+            pendingConnections.delete(streamId);
+          }
           connectingSockets--;
         }
         return;
@@ -728,12 +803,17 @@ export default {
       }
 
       if (packetType === PKT_CLOSE) {
+        // Cancel a connection still resolving/connecting/negotiating SOCKS5.
+        pendingConnections.get(streamId)?.abort();
         // The peer already sent CLOSE; clean up without echoing another CLOSE.
         closeStream(streamId, bytes.byteLength >= 6 ? view.getUint8(5) : 0x01, false);
       }
     });
 
     server.addEventListener("close", () => {
+      for (const controller of pendingConnections.values()) {
+        controller.abort();
+      }
       for (const streamId of Array.from(streams.keys())) {
         closeStream(streamId, 0x01, false);
       }

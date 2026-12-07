@@ -30,214 +30,7 @@ interface Env {
   UPSTREAM_PORT?: string | number;
   UPSTREAM_USER?: string;
   UPSTREAM_PASS?: string;
-  REQUIRE_ACCESS?: string;
   ALLOWED_ORIGINS?: string;
-  GITHUB_CLIENT_ID?: string;
-  GITHUB_CLIENT_SECRET?: string;
-  ALLOWED_GITHUB_LOGIN?: string;
-  WISP_TICKET_SECRET?: string;
-  REQUIRE_GITHUB_AUTH?: string;
-}
-
-const FRONTEND_URL = "https://lillukey.github.io/staticsj-test/";
-const OAUTH_CALLBACK_URL = "https://wispcloud.lucas0li0825.workers.dev/auth/github/callback";
-const OAUTH_STATE_COOKIE = "wisp_oauth_state";
-const WISP_TICKET_LIFETIME_SECONDS = 15 * 60;
-
-function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function base64UrlDecode(value: string): Uint8Array {
-  const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
-  const padded = normalized + "=".repeat((4 - normalized.length % 4) % 4);
-  const binary = atob(padded);
-  return Uint8Array.from(binary, character => character.charCodeAt(0));
-}
-
-function getCookie(request: Request, name: string): string | null {
-  const cookieHeader = request.headers.get("Cookie") ?? "";
-  for (const part of cookieHeader.split(";")) {
-    const separator = part.indexOf("=");
-    if (separator < 0) continue;
-    if (part.slice(0, separator).trim() === name) {
-      return part.slice(separator + 1).trim();
-    }
-  }
-  return null;
-}
-
-function cookieHeader(name: string, value: string, maxAge: number): string {
-  return name + "=" + value + "; Max-Age=" + maxAge +
-    "; Path=/; Secure; HttpOnly; SameSite=Lax";
-}
-
-async function importTicketKey(secret: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign", "verify"]
-  );
-}
-
-async function verifyTicket(
-  ticket: string,
-  secret: string,
-  allowedLogin: string
-): Promise<boolean> {
-  if (!secret || ticket.length > 2048) return false;
-  const parts = ticket.split(".");
-  if (parts.length !== 2) return false;
-
-  try {
-    const valid = await crypto.subtle.verify(
-      "HMAC",
-      await importTicketKey(secret),
-      base64UrlDecode(parts[1]),
-      new TextEncoder().encode(parts[0])
-    );
-    if (!valid) return false;
-
-    const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0]))) as {
-      sub?: unknown; iat?: unknown; exp?: unknown;
-    };
-    const now = Math.floor(Date.now() / 1000);
-    return typeof payload.sub === "string" &&
-      payload.sub.toLowerCase() === allowedLogin.toLowerCase() &&
-      Number.isInteger(payload.iat) && Number.isInteger(payload.exp) &&
-      Number(payload.iat) <= now + 30 &&
-      Number(payload.exp) > now &&
-      Number(payload.exp) - Number(payload.iat) <= WISP_TICKET_LIFETIME_SECONDS;
-  } catch {
-    return false;
-  }
-}
-
-async function handleGitHubOAuth(request: Request, env: Env): Promise<Response | null> {
-  const url = new URL(request.url);
-
-  if (url.pathname === "/auth/github" && request.method === "GET") {
-    if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET ||
-        !env.WISP_TICKET_SECRET || !env.ALLOWED_GITHUB_LOGIN) {
-      return new Response("GitHub authentication is not fully configured.", { status: 503 });
-    }
-
-    const state = base64UrlEncode(crypto.getRandomValues(new Uint8Array(32)));
-    const authorize = new URL("https://github.com/login/oauth/authorize");
-    authorize.searchParams.set("client_id", env.GITHUB_CLIENT_ID);
-    authorize.searchParams.set("redirect_uri", OAUTH_CALLBACK_URL);
-    authorize.searchParams.set("scope", "read:user");
-    authorize.searchParams.set("state", state);
-
-    return new Response(null, {
-      status: 302,
-      headers: {
-        Location: authorize.toString(),
-        "Set-Cookie": cookieHeader(OAUTH_STATE_COOKIE, state, 600),
-        "Cache-Control": "no-store"
-      }
-    });
-  }
-
-  if (url.pathname === "/auth/github/callback" && request.method === "GET") {
-    const clearStateCookie = cookieHeader(OAUTH_STATE_COOKIE, "", 0);
-    const fail = (message: string, status = 400) => new Response(message, {
-      status,
-      headers: { "Set-Cookie": clearStateCookie, "Cache-Control": "no-store" }
-    });
-
-    const state = url.searchParams.get("state");
-    const savedState = getCookie(request, OAUTH_STATE_COOKIE);
-    const code = url.searchParams.get("code");
-    if (url.searchParams.has("error")) {
-      return fail("GitHub sign-in was cancelled or denied.");
-    }
-    if (!state || !savedState || state !== savedState || !code) {
-      return fail("GitHub sign-in could not be verified. Please start again.");
-    }
-
-    try {
-      const tokenResponse = await fetch("https://github.com/login/oauth/access_token", {
-        method: "POST",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          client_id: env.GITHUB_CLIENT_ID,
-          client_secret: env.GITHUB_CLIENT_SECRET,
-          code,
-          redirect_uri: OAUTH_CALLBACK_URL
-        })
-      });
-      if (!tokenResponse.ok) return fail("GitHub token exchange failed.", 502);
-      const tokenData = await tokenResponse.json() as {
-        access_token?: string; error?: string;
-      };
-      if (!tokenData.access_token || tokenData.error) {
-        return fail("GitHub did not issue an access token.", 401);
-      }
-
-      const userResponse = await fetch("https://api.github.com/user", {
-        headers: {
-          Authorization: "Bearer " + tokenData.access_token,
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-          "User-Agent": "WispCloud"
-        }
-      });
-      if (!userResponse.ok) return fail("Could not verify the GitHub account.", 502);
-      const user = await userResponse.json() as { login?: string };
-      const expectedLogin = String(env.ALLOWED_GITHUB_LOGIN ?? "").toLowerCase();
-      if (!user.login || user.login.toLowerCase() !== expectedLogin) {
-        return fail("This GitHub account is not authorized for WispCloud.", 403);
-      }
-
-      const now = Math.floor(Date.now() / 1000);
-      const payload = {
-        sub: user.login,
-        iat: now,
-        exp: now + WISP_TICKET_LIFETIME_SECONDS
-      };
-      const encodedPayload = base64UrlEncode(new TextEncoder().encode(JSON.stringify(payload)));
-      const signature = await crypto.subtle.sign(
-        "HMAC",
-        await importTicketKey(String(env.WISP_TICKET_SECRET ?? "")),
-        new TextEncoder().encode(encodedPayload)
-      );
-      const ticket = encodedPayload + "." + base64UrlEncode(new Uint8Array(signature));
-      const destination = new URL(FRONTEND_URL);
-      destination.hash = new URLSearchParams({ wisp_ticket: ticket }).toString();
-
-      return new Response(null, {
-        status: 302,
-        headers: {
-          Location: destination.toString(),
-          "Set-Cookie": clearStateCookie,
-          "Cache-Control": "no-store",
-          "Referrer-Policy": "no-referrer"
-        }
-      });
-    } catch {
-      return fail("GitHub sign-in failed unexpectedly. Please try again.", 502);
-    }
-  }
-
-  return null;
-}
-
-interface AccessIdentity {
-  email?: string;
-}
-
-interface AccessRequestContext extends ExecutionContext {
-  access?: {
-    getIdentity(): Promise<AccessIdentity | undefined>;
-  };
 }
 
 const DEFAULT_ALLOWED_ORIGINS = ["https://lillukey.github.io"];
@@ -255,21 +48,6 @@ function isAllowedOrigin(request: Request, env: Env): boolean {
     : DEFAULT_ALLOWED_ORIGINS;
 
   return allowedOrigins.includes(origin);
-}
-
-async function hasAuthenticatedAccess(
-  context: AccessRequestContext
-): Promise<boolean> {
-  // Cloudflare populates ctx.access only after a hostname-based Access
-  // application has authenticated the incoming request.
-  if (!context.access) return false;
-
-  try {
-    const identity = await context.access.getIdentity();
-    return typeof identity?.email === "string" && identity.email.length > 0;
-  } catch {
-    return false;
-  }
 }
 
 interface SocksReadBuffer {
@@ -897,12 +675,8 @@ function makeDataPacket(streamId: number, payload: Uint8Array): Uint8Array {
 export default {
   async fetch(
     request: Request,
-    env: Env,
-    ctx: AccessRequestContext
+    env: Env
   ): Promise<Response> {
-    const oauthResponse = await handleGitHubOAuth(request, env);
-    if (oauthResponse) return oauthResponse;
-
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Wisp Worker Backup Ready", { status: 200 });
     }
@@ -911,27 +685,6 @@ export default {
     // origins to reduce cross-site WebSocket hijacking and drive-by use.
     if (!isAllowedOrigin(request, env)) {
       return new Response("WebSocket origin is not allowed.", { status: 403 });
-    }
-
-    if (String(env.REQUIRE_GITHUB_AUTH ?? "").toLowerCase() === "true") {
-      const ticket = new URL(request.url).searchParams.get("ticket") ?? "";
-      if (!(await verifyTicket(
-        ticket,
-        String(env.WISP_TICKET_SECRET ?? ""),
-        String(env.ALLOWED_GITHUB_LOGIN ?? "")
-      ))) {
-        return new Response("A valid GitHub sign-in ticket is required.", { status: 401 });
-      }
-    }
-
-    // Roll out in two steps: configure a hostname-based Access application,
-    // then set REQUIRE_ACCESS=true in the Production Worker variables.
-    if (String(env.REQUIRE_ACCESS ?? "").toLowerCase() === "true") {
-      if (!(await hasAuthenticatedAccess(ctx))) {
-        return new Response("Cloudflare Access authentication is required.", {
-          status: 403
-        });
-      }
     }
 
     const pair = new WebSocketPair();

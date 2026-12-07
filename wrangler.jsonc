@@ -3,5 +3,9 @@
   "name": "wispcloud",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-02",
-  "workers_dev": true
+  "workers_dev": true,
+  "vars": {
+    "UPSTREAM_HOST": "104.168.87.130",
+    "UPSTREAM_PORT": "443"
+  }
 }

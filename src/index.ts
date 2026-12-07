@@ -234,17 +234,295 @@ async function negotiateSocks5(
   return socket;
 }
 
+// Cloudflare's published anycast ranges for proxied hostnames.
+// Source: https://www.cloudflare.com/ips/
+const CLOUDFLARE_IPV4_CIDRS = [
+  "103.21.244.0/22",
+  "103.22.200.0/22",
+  "103.31.4.0/22",
+  "104.16.0.0/13",
+  "104.24.0.0/14",
+  "108.162.192.0/18",
+  "131.0.72.0/22",
+  "141.101.64.0/18",
+  "162.158.0.0/15",
+  "172.64.0.0/13",
+  "173.245.48.0/20",
+  "188.114.96.0/20",
+  "190.93.240.0/20",
+  "197.234.240.0/22",
+  "198.41.128.0/17"
+];
+
+const CLOUDFLARE_IPV6_CIDRS = [
+  "2400:cb00::/32",
+  "2606:4700::/32",
+  "2803:f800::/32",
+  "2405:b500::/32",
+  "2405:8100::/32",
+  "2a06:98c0::/29",
+  "2c0f:f248::/32"
+];
+
+const CLOUDFLARE_DNS_RESOLVER_IPS = new Set(["1.1.1.1", "1.0.0.1"]);
+const DNS_LOOKUP_TIMEOUT_MS = 1500;
+const DNS_CLASSIFICATION_CACHE_TTL_MS = 30_000;
+const DNS_CLASSIFICATION_CACHE_MAX_ENTRIES = 256;
+
+interface DnsJsonAnswer {
+  type?: number;
+  data?: string;
+}
+
+interface DnsJsonResponse {
+  Status?: number;
+  Answer?: DnsJsonAnswer[];
+}
+
+const cloudflareClassificationCache = new Map<
+  string,
+  { isCloudflare: boolean; expiresAt: number }
+>();
+
+function parseIPv4(value: string): number | null {
+  const octets = value.split(".");
+  if (octets.length !== 4) return null;
+
+  let result = 0;
+  for (const octet of octets) {
+    if (!/^\\d{1,3}$/.test(octet)) return null;
+    const parsed = Number(octet);
+    if (parsed < 0 || parsed > 255) return null;
+    result = (result * 256) + parsed;
+  }
+
+  return result >>> 0;
+}
+
+function ipv4MatchesCidr(address: string, cidr: string): boolean {
+  const [network, prefixText] = cidr.split("/");
+  const ipValue = parseIPv4(address);
+  const networkValue = parseIPv4(network);
+  const prefix = Number(prefixText);
+
+  if (
+    ipValue === null ||
+    networkValue === null ||
+    !Number.isInteger(prefix) ||
+    prefix < 0 ||
+    prefix > 32
+  ) {
+    return false;
+  }
+
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  return (ipValue & mask) === (networkValue & mask);
+}
+
+function parseIPv6(value: string): bigint | null {
+  let address = value.toLowerCase().replace(/^\\[|\\]$/g, "");
+  if (!address || address.includes("%")) return null;
+
+  // Convert an embedded dotted-quad suffix into its two hexadecimal groups.
+  if (address.includes(".")) {
+    const lastColon = address.lastIndexOf(":");
+    if (lastColon < 0) return null;
+    const ipv4 = parseIPv4(address.slice(lastColon + 1));
+    if (ipv4 === null) return null;
+    const high = ((ipv4 >>> 16) & 0xffff).toString(16);
+    const low = (ipv4 & 0xffff).toString(16);
+    address = address.slice(0, lastColon + 1) + high + ":" + low;
+  }
+
+  const compressionIndex = address.indexOf("::");
+  if (
+    compressionIndex !== -1 &&
+    address.indexOf("::", compressionIndex + 2) !== -1
+  ) {
+    return null;
+  }
+
+  let groups: string[];
+  if (compressionIndex === -1) {
+    groups = address.split(":");
+    if (groups.length !== 8) return null;
+  } else {
+    const left = address.slice(0, compressionIndex).split(":").filter(Boolean);
+    const right = address.slice(compressionIndex + 2).split(":").filter(Boolean);
+    const zeroGroups = 8 - left.length - right.length;
+    if (zeroGroups < 1) return null;
+    groups = [
+      ...left,
+      ...Array.from({ length: zeroGroups }, () => "0"),
+      ...right
+    ];
+  }
+
+  if (
+    groups.length !== 8 ||
+    groups.some(group => !/^[0-9a-f]{1,4}$/.test(group))
+  ) {
+    return null;
+  }
+
+  return groups.reduce(
+    (result, group) => (result << 16n) | BigInt(`0x${group}`),
+    0n
+  );
+}
+
+function ipv6MatchesCidr(address: string, cidr: string): boolean {
+  const [network, prefixText] = cidr.split("/");
+  const ipValue = parseIPv6(address);
+  const networkValue = parseIPv6(network);
+  const prefix = Number(prefixText);
+
+  if (
+    ipValue === null ||
+    networkValue === null ||
+    !Number.isInteger(prefix) ||
+    prefix < 0 ||
+    prefix > 128
+  ) {
+    return false;
+  }
+
+  const mask = prefix === 0
+    ? 0n
+    : ((1n << BigInt(prefix)) - 1n) << BigInt(128 - prefix);
+
+  return (ipValue & mask) === (networkValue & mask);
+}
+
+function isCloudflareAddress(value: string): boolean {
+  const address = value.trim().replace(/^\\[|\\]$/g, "").toLowerCase();
+  if (CLOUDFLARE_DNS_RESOLVER_IPS.has(address)) return true;
+
+  if (parseIPv4(address) !== null) {
+    return CLOUDFLARE_IPV4_CIDRS.some(cidr => ipv4MatchesCidr(address, cidr));
+  }
+
+  if (parseIPv6(address) !== null) {
+    return CLOUDFLARE_IPV6_CIDRS.some(cidr => ipv6MatchesCidr(address, cidr));
+  }
+
+  return false;
+}
+
+async function resolveDnsAddresses(
+  hostname: string,
+  recordType: 1 | 28
+): Promise<string[]> {
+  try {
+    const url = new URL("https://dns.google/resolve");
+    url.searchParams.set("name", hostname);
+    url.searchParams.set("type", String(recordType));
+    // Do not disclose a client subnet to the recursive resolver.
+    url.searchParams.set("edns_client_subnet", "0.0.0.0/0");
+
+    const response = await fetch(url.toString(), {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(DNS_LOOKUP_TIMEOUT_MS)
+    });
+    if (!response.ok) return [];
+
+    const result = await response.json() as DnsJsonResponse;
+    if (result.Status !== 0 || !Array.isArray(result.Answer)) return [];
+
+    return result.Answer
+      .filter(answer => answer.type === recordType && typeof answer.data === "string")
+      .map(answer => answer.data!);
+  } catch {
+    // DNS classification is advisory. A failed lookup leaves normal routing
+    // unchanged rather than preventing unrelated destinations from connecting.
+    return [];
+  }
+}
+
+async function shouldUseSocks5First(hostname: string): Promise<boolean> {
+  if (isCloudflareAddress(hostname)) return true;
+
+  // A syntactically valid non-Cloudflare IP literal needs no DNS lookup.
+  const normalizedHost = hostname.trim().replace(/\\.$/, "").toLowerCase();
+  if (parseIPv4(normalizedHost) !== null || parseIPv6(normalizedHost) !== null) {
+    return false;
+  }
+
+  const cached = cloudflareClassificationCache.get(normalizedHost);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.isCloudflare;
+  }
+
+  const [ipv4Addresses, ipv6Addresses] = await Promise.all([
+    resolveDnsAddresses(normalizedHost, 1),
+    resolveDnsAddresses(normalizedHost, 28)
+  ]);
+  const isCloudflare = [...ipv4Addresses, ...ipv6Addresses]
+    .some(address => isCloudflareAddress(address));
+
+  if (cloudflareClassificationCache.size >= DNS_CLASSIFICATION_CACHE_MAX_ENTRIES) {
+    const oldestKey = cloudflareClassificationCache.keys().next().value;
+    if (oldestKey !== undefined) cloudflareClassificationCache.delete(oldestKey);
+  }
+  cloudflareClassificationCache.set(normalizedHost, {
+    isCloudflare,
+    expiresAt: Date.now() + DNS_CLASSIFICATION_CACHE_TTL_MS
+  });
+
+  return isCloudflare;
+}
+
+async function connectViaSocks5(
+  hostname: string,
+  port: number,
+  env: Env
+): Promise<Socket> {
+  const upstreamHost = String(env.UPSTREAM_HOST ?? "").trim();
+  if (!upstreamHost) {
+    throw new Error("UPSTREAM_HOST is required for SOCKS5 routing.");
+  }
+
+  const rawUpstreamPort = env.UPSTREAM_PORT;
+  const upstreamPort =
+    rawUpstreamPort === undefined || String(rawUpstreamPort).trim() === ""
+      ? DEFAULT_UPSTREAM_PORT
+      : Number(rawUpstreamPort);
+
+  if (!Number.isInteger(upstreamPort) || upstreamPort < 1 || upstreamPort > 65535) {
+    throw new Error("UPSTREAM_PORT must be an integer between 1 and 65535.");
+  }
+
+  let upstreamSocket: Socket | undefined;
+  try {
+    upstreamSocket = connect(
+      { hostname: upstreamHost, port: upstreamPort },
+      { allowHalfOpen: true }
+    );
+    await upstreamSocket.opened;
+    return await negotiateSocks5(upstreamSocket, hostname, port, env);
+  } catch (error) {
+    try { await upstreamSocket?.close(); } catch {}
+    throw new Error(
+      `SOCKS5 upstream ${upstreamHost}:${upstreamPort} failed while connecting to ${hostname}:${port}.`,
+      { cause: error }
+    );
+  }
+}
+
 /**
- * Try the requested destination directly first. If that connection fails,
- * connect to the configured SOCKS5 proxy and tunnel the destination through it.
+ * Route Cloudflare destinations through SOCKS5 immediately. For other
+ * destinations, retain direct TCP first and use SOCKS5 only on direct failure.
  */
 async function createOutboundSocket(
   hostname: string,
   port: number,
   env: Env
 ): Promise<Socket> {
-  let directSocket: Socket | undefined;
+  if (await shouldUseSocks5First(hostname)) {
+    return connectViaSocks5(hostname, port, env);
+  }
 
+  let directSocket: Socket | undefined;
   try {
     directSocket = connect({ hostname, port }, { allowHalfOpen: true });
     await directSocket.opened;
@@ -252,33 +530,11 @@ async function createOutboundSocket(
   } catch (directError) {
     try { await directSocket?.close(); } catch {}
 
-    const upstreamHost = String(env.UPSTREAM_HOST ?? "").trim();
-    if (!upstreamHost) {
-      throw directError;
-    }
-
-    const rawUpstreamPort = env.UPSTREAM_PORT;
-    const upstreamPort =
-      rawUpstreamPort === undefined || String(rawUpstreamPort).trim() === ""
-        ? DEFAULT_UPSTREAM_PORT
-        : Number(rawUpstreamPort);
-
-    if (!Number.isInteger(upstreamPort) || upstreamPort < 1 || upstreamPort > 65535) {
-      throw new Error("UPSTREAM_PORT must be an integer between 1 and 65535.");
-    }
-
-    let fallbackSocket: Socket | undefined;
     try {
-      fallbackSocket = connect(
-        { hostname: upstreamHost, port: upstreamPort },
-        { allowHalfOpen: true }
-      );
-      await fallbackSocket.opened;
-      return await negotiateSocks5(fallbackSocket, hostname, port, env);
+      return await connectViaSocks5(hostname, port, env);
     } catch (fallbackError) {
-      try { await fallbackSocket?.close(); } catch {}
       throw new Error(
-        `Direct TCP connection to ${hostname}:${port} failed, and SOCKS5 upstream ${upstreamHost}:${upstreamPort} failed.`,
+        `Direct TCP connection to ${hostname}:${port} failed, and SOCKS5 fallback also failed.`,
         { cause: fallbackError }
       );
     }

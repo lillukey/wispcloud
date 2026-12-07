@@ -6,8 +6,6 @@
   "workers_dev": true,
   "vars": {
     "UPSTREAM_HOST": "104.164.49.38",
-    "UPSTREAM_PORT": "7693",
-    "ALLOWED_GITHUB_LOGIN": "lillukey",
-    "GITHUB_CLIENT_ID": "Ov23ligpL5xHJPDGB74S"
+    "UPSTREAM_PORT": "7693"
   }
 }

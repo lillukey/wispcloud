@@ -283,6 +283,17 @@ const cloudflareClassificationCache = new Map<
   string,
   { isCloudflare: boolean; expiresAt: number }
 >();
+// Coalesce simultaneous DNS classifications for the same hostname.
+const cloudflareClassificationInflight = new Map<string, Promise<boolean>>();
+
+// Prevent stalled destinations or SOCKS5 servers from occupying a connection
+// slot indefinitely. Direct failures still proceed to the SOCKS5 fallback.
+const OUTBOUND_CONNECT_TIMEOUT_MS = 10_000;
+
+function createAttemptSignal(parent?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(OUTBOUND_CONNECT_TIMEOUT_MS);
+  return parent ? AbortSignal.any([parent, timeoutSignal]) : timeoutSignal;
+}
 
 function parseIPv4(value: string): number | null {
   const octets = value.split(".");
@@ -456,26 +467,42 @@ async function shouldUseSocks5First(
     return cached.isCloudflare;
   }
 
-  const [ipv4Addresses, ipv6Addresses] = await Promise.all([
-    resolveDnsAddresses(normalizedHost, 1),
-    resolveDnsAddresses(normalizedHost, 28)
-  ]);
-  if (signal?.aborted) {
-    throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
-  }
-  const isCloudflare = [...ipv4Addresses, ...ipv6Addresses]
-    .some(address => isCloudflareAddress(address));
+  // Reuse an in-progress A/AAAA lookup rather than issuing duplicate DNS
+  // requests when several streams connect to the same hostname at once.
+  let lookup = cloudflareClassificationInflight.get(normalizedHost);
+  if (!lookup) {
+    lookup = (async () => {
+      const [ipv4Addresses, ipv6Addresses] = await Promise.all([
+        resolveDnsAddresses(normalizedHost, 1),
+        resolveDnsAddresses(normalizedHost, 28)
+      ]);
+      const isCloudflare = [...ipv4Addresses, ...ipv6Addresses]
+        .some(address => isCloudflareAddress(address));
 
-  if (cloudflareClassificationCache.size >= DNS_CLASSIFICATION_CACHE_MAX_ENTRIES) {
-    const oldestKey = cloudflareClassificationCache.keys().next().value;
-    if (oldestKey !== undefined) cloudflareClassificationCache.delete(oldestKey);
-  }
-  cloudflareClassificationCache.set(normalizedHost, {
-    isCloudflare,
-    expiresAt: Date.now() + DNS_CLASSIFICATION_CACHE_TTL_MS
-  });
+      if (cloudflareClassificationCache.size >= DNS_CLASSIFICATION_CACHE_MAX_ENTRIES) {
+        const oldestKey = cloudflareClassificationCache.keys().next().value;
+        if (oldestKey !== undefined) cloudflareClassificationCache.delete(oldestKey);
+      }
+      cloudflareClassificationCache.set(normalizedHost, {
+        isCloudflare,
+        expiresAt: Date.now() + DNS_CLASSIFICATION_CACHE_TTL_MS
+      });
 
-  return isCloudflare;
+      return isCloudflare;
+    })();
+
+    cloudflareClassificationInflight.set(normalizedHost, lookup);
+  }
+
+  try {
+    const result = await lookup;
+    throwIfAborted(signal);
+    return result;
+  } finally {
+    if (cloudflareClassificationInflight.get(normalizedHost) === lookup) {
+      cloudflareClassificationInflight.delete(normalizedHost);
+    }
+  }
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -571,17 +598,19 @@ async function createOutboundSocket(
   signal?: AbortSignal
 ): Promise<OutboundConnection> {
   if (await shouldUseSocks5First(hostname, signal)) {
-    return connectViaSocks5(hostname, port, env, signal);
+    // Bound both TCP establishment and the SOCKS5 negotiation itself.
+    return connectViaSocks5(hostname, port, env, createAttemptSignal(signal));
   }
 
   throwIfAborted(signal);
   try {
-    return await connectDirect(hostname, port, signal);
+    return await connectDirect(hostname, port, createAttemptSignal(signal));
   } catch (directError) {
+    // A client cancellation must not trigger a second outbound attempt.
     if (signal?.aborted) throw directError;
 
     try {
-      return await connectViaSocks5(hostname, port, env, signal);
+      return await connectViaSocks5(hostname, port, env, createAttemptSignal(signal));
     } catch (fallbackError) {
       throw new Error(
         `Direct TCP connection to ${hostname}:${port} failed, and SOCKS5 fallback also failed.`,

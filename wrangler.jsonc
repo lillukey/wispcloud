@@ -6,6 +6,6 @@
   "workers_dev": true,
   "vars": {
     "UPSTREAM_HOST": "147.224.59.149",
-    "UPSTREAM_PORT": "443"
+    "UPSTREAM_PORT": "7693"
   }
 }

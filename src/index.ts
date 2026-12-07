@@ -15,6 +15,68 @@ const PKT_INFO = 0x05;
 const STREAM_TCP = 0x01;
 const BUFFER_SIZE = 128;
 
+// Optional Cloudflare Worker environment bindings:
+// UPSTREAM_HOST: hostname of an external TCP/SNI relay
+// UPSTREAM_PORT: relay port (defaults to 443 when omitted or invalid)
+const DEFAULT_UPSTREAM_PORT = 443;
+
+interface Env {
+  UPSTREAM_HOST?: string;
+  UPSTREAM_PORT?: string | number;
+}
+
+/**
+ * Open the requested destination directly first. If Cloudflare rejects the
+ * direct outbound socket, retry through the configured external SNI relay.
+ *
+ * The fallback is a raw TCP stream: the client's original TLS ClientHello,
+ * including its original SNI value, is forwarded unchanged by the Wisp
+ * DATA/readable piping below. The upstream must therefore be an SNI-aware
+ * TCP relay, not an ordinary HTTPS website.
+ */
+async function createOutboundSocket(
+  hostname: string,
+  port: number,
+  env: Env
+): Promise<Socket> {
+  let directSocket: Socket | undefined;
+
+  try {
+    directSocket = connect({ hostname, port }, { allowHalfOpen: true });
+    await directSocket.opened;
+    return directSocket;
+  } catch (directError) {
+    try { await directSocket?.close(); } catch {}
+
+    const upstreamHost = String(env.UPSTREAM_HOST ?? "").trim();
+    if (!upstreamHost) {
+      throw directError;
+    }
+
+    const configuredPort = Number(env.UPSTREAM_PORT);
+    const upstreamPort =
+      Number.isInteger(configuredPort) && configuredPort > 0 && configuredPort <= 65535
+        ? configuredPort
+        : DEFAULT_UPSTREAM_PORT;
+
+    let fallbackSocket: Socket | undefined;
+    try {
+      fallbackSocket = connect(
+        { hostname: upstreamHost, port: upstreamPort },
+        { allowHalfOpen: true }
+      );
+      await fallbackSocket.opened;
+      return fallbackSocket;
+    } catch (fallbackError) {
+      try { await fallbackSocket?.close(); } catch {}
+      throw new Error(
+        `Direct TCP connection to ${hostname}:${port} failed, and upstream relay ${upstreamHost}:${upstreamPort} also failed.`,
+        { cause: fallbackError }
+      );
+    }
+  }
+}
+
 // Cloudflare limits simultaneous outbound connections that are still
 // establishing. Established sockets no longer count toward that limit.
 // Keep one slot free; this is NOT a cap on established TCP streams.
@@ -48,7 +110,7 @@ function makeDataPacket(streamId: number, payload: Uint8Array): Uint8Array {
 }
 
 export default {
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, env: Env): Promise<Response> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Wisp Worker Backup Ready", { status: 200 });
     }
@@ -136,9 +198,9 @@ export default {
         let entry: StreamEntry | undefined;
 
         try {
-          // Preserve TCP half-closes: a proxy must not automatically close its
-          // writable side just because the remote peer ended its readable side.
-          socket = connect({ hostname, port }, { allowHalfOpen: true });
+          // Try the requested destination first, then the configured external
+          // SNI relay if Cloudflare rejects the direct outbound connection.
+          socket = await createOutboundSocket(hostname, port, env);
           const writer = socket.writable.getWriter();
           entry = { writer, socket, closed: false };
           streams.set(streamId, entry);

@@ -29,6 +29,52 @@ interface Env {
   UPSTREAM_PORT?: string | number;
   UPSTREAM_USER?: string;
   UPSTREAM_PASS?: string;
+  // Set to "true" in the Cloudflare dashboard after configuring hostname-based Access.
+  REQUIRE_ACCESS?: string;
+  // Comma-separated browser origins allowed to open Wisp WebSockets.
+  ALLOWED_ORIGINS?: string;
+}
+
+interface AccessIdentity {
+  email?: string;
+}
+
+interface AccessRequestContext extends ExecutionContext {
+  access?: {
+    getIdentity(): Promise<AccessIdentity | undefined>;
+  };
+}
+
+const DEFAULT_ALLOWED_ORIGINS = ["https://lillukey.github.io"];
+
+function isAllowedOrigin(request: Request, env: Env): boolean {
+  const origin = request.headers.get("Origin");
+  if (!origin) return false;
+
+  const configuredOrigins = String(env.ALLOWED_ORIGINS ?? "")
+    .split(",")
+    .map(value => value.trim())
+    .filter(Boolean);
+  const allowedOrigins = configuredOrigins.length > 0
+    ? configuredOrigins
+    : DEFAULT_ALLOWED_ORIGINS;
+
+  return allowedOrigins.includes(origin);
+}
+
+async function hasAuthenticatedAccess(
+  context: AccessRequestContext
+): Promise<boolean> {
+  // Cloudflare populates ctx.access only after a hostname-based Access
+  // application has authenticated the incoming request.
+  if (!context.access) return false;
+
+  try {
+    const identity = await context.access.getIdentity();
+    return typeof identity?.email === "string" && identity.email.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 interface SocksReadBuffer {
@@ -654,9 +700,29 @@ function makeDataPacket(streamId: number, payload: Uint8Array): Uint8Array {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: Env,
+    ctx: AccessRequestContext
+  ): Promise<Response> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Wisp Worker Backup Ready", { status: 200 });
+    }
+
+    // Browsers always send Origin for WebSocket handshakes. Reject unknown
+    // origins to reduce cross-site WebSocket hijacking and drive-by use.
+    if (!isAllowedOrigin(request, env)) {
+      return new Response("WebSocket origin is not allowed.", { status: 403 });
+    }
+
+    // Roll out in two steps: configure a hostname-based Access application,
+    // then set REQUIRE_ACCESS=true in the Production Worker variables.
+    if (String(env.REQUIRE_ACCESS ?? "").toLowerCase() === "true") {
+      if (!(await hasAuthenticatedAccess(ctx))) {
+        return new Response("Cloudflare Access authentication is required.", {
+          status: 403
+        });
+      }
     }
 
     const pair = new WebSocketPair();

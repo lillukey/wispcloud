@@ -662,8 +662,8 @@ export default {
         let entry: StreamEntry | undefined;
 
         try {
-          // Try the requested destination first, then the configured external
-          // SNI relay if Cloudflare rejects the direct outbound connection.
+          // Cloudflare destinations are routed through SOCKS5 first;
+          // all other destinations retain direct-first with SOCKS5 fallback.
           socket = await createOutboundSocket(hostname, port, env);
           const writer = socket.writable.getWriter();
           entry = { writer, socket, closed: false };

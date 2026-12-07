@@ -15,24 +15,228 @@ const PKT_INFO = 0x05;
 const STREAM_TCP = 0x01;
 const BUFFER_SIZE = 128;
 
-// Optional Cloudflare Worker environment bindings:
-// UPSTREAM_HOST: hostname of an external TCP/SNI relay
-// UPSTREAM_PORT: relay port (defaults to 443 when omitted or invalid)
-const DEFAULT_UPSTREAM_PORT = 443;
+// Optional SOCKS5 upstream bindings. The fallback port defaults to 1080.
+const DEFAULT_UPSTREAM_PORT = 1080;
 
 interface Env {
   UPSTREAM_HOST?: string;
   UPSTREAM_PORT?: string | number;
+  UPSTREAM_USER?: string;
+  UPSTREAM_PASS?: string;
+}
+
+interface SocksReadBuffer {
+  remaining: Uint8Array;
 }
 
 /**
- * Open the requested destination directly first. If Cloudflare rejects the
- * direct outbound socket, retry through the configured external SNI relay.
- *
- * The fallback is a raw TCP stream: the client's original TLS ClientHello,
- * including its original SNI value, is forwarded unchanged by the Wisp
- * DATA/readable piping below. The upstream must therefore be an SNI-aware
- * TCP relay, not an ordinary HTTPS website.
+ * Read exactly length bytes from a stream. If a read returns more bytes than
+ * requested, retain the excess for the application stream after negotiation.
+ */
+async function readExact(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  state: SocksReadBuffer,
+  length: number
+): Promise<Uint8Array> {
+  const result = new Uint8Array(length);
+  let offset = 0;
+
+  while (offset < length) {
+    if (state.remaining.byteLength > 0) {
+      const count = Math.min(length - offset, state.remaining.byteLength);
+      result.set(state.remaining.subarray(0, count), offset);
+      state.remaining = state.remaining.subarray(count);
+      offset += count;
+      continue;
+    }
+
+    const { done, value } = await reader.read();
+    if (done || !value) {
+      throw new Error("SOCKS5 upstream closed during negotiation.");
+    }
+
+    const count = Math.min(length - offset, value.byteLength);
+    result.set(value.subarray(0, count), offset);
+    offset += count;
+
+    if (count < value.byteLength) {
+      state.remaining = value.subarray(count);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Complete a SOCKS5 CONNECT handshake (RFC 1928), optionally using
+ * username/password authentication (RFC 1929).
+ */
+async function negotiateSocks5(
+  socket: Socket,
+  hostname: string,
+  port: number,
+  env: Env
+): Promise<Socket> {
+  const reader = socket.readable.getReader();
+  const writer = socket.writable.getWriter();
+  const readState: SocksReadBuffer = { remaining: new Uint8Array(0) };
+  let handshakeComplete = false;
+
+  try {
+    const username = env.UPSTREAM_USER;
+    const hasUsername = username !== undefined;
+    const encoder = new TextEncoder();
+
+    let userBytes = new Uint8Array(0);
+    let passBytes = new Uint8Array(0);
+
+    if (hasUsername) {
+      userBytes = encoder.encode(username);
+      passBytes = encoder.encode(env.UPSTREAM_PASS ?? "");
+      if (
+        userBytes.byteLength < 1 || userBytes.byteLength > 255 ||
+        passBytes.byteLength < 1 || passBytes.byteLength > 255
+      ) {
+        throw new Error("SOCKS5 username and password must each encode to 1–255 bytes.");
+      }
+    }
+
+    // Offer no-auth and, when credentials are configured, RFC 1929 auth.
+    await writer.write(
+      hasUsername
+        ? new Uint8Array([0x05, 0x02, 0x00, 0x02])
+        : new Uint8Array([0x05, 0x01, 0x00])
+    );
+
+    const methodReply = await readExact(reader, readState, 2);
+    if (methodReply[0] !== 0x05 || methodReply[1] === 0xff) {
+      throw new Error("SOCKS5 upstream rejected the offered authentication methods.");
+    }
+
+    if (methodReply[1] === 0x02) {
+      if (!hasUsername) {
+        throw new Error("SOCKS5 upstream requires credentials, but none were configured.");
+      }
+
+      const authFrame = new Uint8Array(3 + userBytes.byteLength + passBytes.byteLength);
+      let offset = 0;
+      authFrame[offset++] = 0x01;
+      authFrame[offset++] = userBytes.byteLength;
+      authFrame.set(userBytes, offset);
+      offset += userBytes.byteLength;
+      authFrame[offset++] = passBytes.byteLength;
+      authFrame.set(passBytes, offset);
+      await writer.write(authFrame);
+
+      const authReply = await readExact(reader, readState, 2);
+      if (authReply[0] !== 0x01 || authReply[1] !== 0x00) {
+        throw new Error("SOCKS5 username/password authentication failed.");
+      }
+    } else if (methodReply[1] !== 0x00) {
+      throw new Error(`SOCKS5 upstream selected unsupported method 0x${methodReply[1].toString(16)}.`);
+    }
+
+    const hostBytes = encoder.encode(hostname);
+    if (hostBytes.byteLength < 1 || hostBytes.byteLength > 255) {
+      throw new Error("SOCKS5 destination hostname must encode to 1–255 bytes.");
+    }
+
+    const connectFrame = new Uint8Array(7 + hostBytes.byteLength);
+    connectFrame.set([0x05, 0x01, 0x00, 0x03, hostBytes.byteLength], 0);
+    connectFrame.set(hostBytes, 5);
+    connectFrame[5 + hostBytes.byteLength] = (port >> 8) & 0xff;
+    connectFrame[6 + hostBytes.byteLength] = port & 0xff;
+    await writer.write(connectFrame);
+
+    // Read only the fixed reply header, then exactly the address and port
+    // bytes indicated by ATYP. readExact preserves any subsequent payload.
+    const replyHeader = await readExact(reader, readState, 4);
+    if (replyHeader[0] !== 0x05) {
+      throw new Error("SOCKS5 upstream returned an invalid reply version.");
+    }
+    if (replyHeader[1] !== 0x00) {
+      throw new Error(`SOCKS5 CONNECT failed with reply code 0x${replyHeader[1].toString(16)}.`);
+    }
+
+    switch (replyHeader[3]) {
+      case 0x01:
+        await readExact(reader, readState, 6); // IPv4 address + bound port
+        break;
+      case 0x03: {
+        const domainLength = await readExact(reader, readState, 1);
+        await readExact(reader, readState, domainLength[0] + 2);
+        break;
+      }
+      case 0x04:
+        await readExact(reader, readState, 18); // IPv6 address + bound port
+        break;
+      default:
+        throw new Error("SOCKS5 upstream returned an unknown address type.");
+    }
+
+    handshakeComplete = true;
+  } finally {
+    // Release both stream locks before the socket is handed to Wisp piping.
+    try { reader.releaseLock(); } catch {}
+    try { writer.releaseLock(); } catch {}
+    if (!handshakeComplete) {
+      try { await socket.close(); } catch {}
+    }
+  }
+
+  // A stream read is allowed to return bytes beyond the requested reply.
+  // Replay those bytes before the socket's remaining readable stream.
+  if (readState.remaining.byteLength > 0) {
+    const buffered = readState.remaining;
+    const originalReadable = socket.readable;
+    let sourceReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let replayBuffered = true;
+
+    const replayReadable = new ReadableStream<Uint8Array>({
+      start() {
+        sourceReader = originalReadable.getReader();
+      },
+      async pull(controller) {
+        if (replayBuffered) {
+          replayBuffered = false;
+          controller.enqueue(buffered);
+          return;
+        }
+
+        try {
+          const { done, value } = await sourceReader!.read();
+          if (done) {
+            controller.close();
+            try { sourceReader?.releaseLock(); } catch {}
+          } else if (value) {
+            controller.enqueue(value);
+          }
+        } catch (error) {
+          controller.error(error);
+          try { sourceReader?.releaseLock(); } catch {}
+        }
+      },
+      async cancel(reason) {
+        try { await sourceReader?.cancel(reason); } finally {
+          try { sourceReader?.releaseLock(); } catch {}
+        }
+      }
+    });
+
+    const socketWithBufferedReadable = Object.create(socket) as Socket;
+    Object.defineProperty(socketWithBufferedReadable, "readable", {
+      configurable: true,
+      value: replayReadable
+    });
+    return socketWithBufferedReadable;
+  }
+
+  return socket;
+}
+
+/**
+ * Try the requested destination directly first. If that connection fails,
+ * connect to the configured SOCKS5 proxy and tunnel the destination through it.
  */
 async function createOutboundSocket(
   hostname: string,
@@ -53,11 +257,15 @@ async function createOutboundSocket(
       throw directError;
     }
 
-    const configuredPort = Number(env.UPSTREAM_PORT);
+    const rawUpstreamPort = env.UPSTREAM_PORT;
     const upstreamPort =
-      Number.isInteger(configuredPort) && configuredPort > 0 && configuredPort <= 65535
-        ? configuredPort
-        : DEFAULT_UPSTREAM_PORT;
+      rawUpstreamPort === undefined || String(rawUpstreamPort).trim() === ""
+        ? DEFAULT_UPSTREAM_PORT
+        : Number(rawUpstreamPort);
+
+    if (!Number.isInteger(upstreamPort) || upstreamPort < 1 || upstreamPort > 65535) {
+      throw new Error("UPSTREAM_PORT must be an integer between 1 and 65535.");
+    }
 
     let fallbackSocket: Socket | undefined;
     try {
@@ -66,11 +274,11 @@ async function createOutboundSocket(
         { allowHalfOpen: true }
       );
       await fallbackSocket.opened;
-      return fallbackSocket;
+      return await negotiateSocks5(fallbackSocket, hostname, port, env);
     } catch (fallbackError) {
       try { await fallbackSocket?.close(); } catch {}
       throw new Error(
-        `Direct TCP connection to ${hostname}:${port} failed, and upstream relay ${upstreamHost}:${upstreamPort} also failed.`,
+        `Direct TCP connection to ${hostname}:${port} failed, and SOCKS5 upstream ${upstreamHost}:${upstreamPort} failed.`,
         { cause: fallbackError }
       );
     }

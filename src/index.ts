@@ -136,7 +136,9 @@ export default {
         let entry: StreamEntry | undefined;
 
         try {
-          socket = connect({ hostname, port });
+          // Preserve TCP half-closes: a proxy must not automatically close its
+          // writable side just because the remote peer ended its readable side.
+          socket = connect({ hostname, port }, { allowHalfOpen: true });
           const writer = socket.writable.getWriter();
           entry = { writer, socket, closed: false };
           streams.set(streamId, entry);

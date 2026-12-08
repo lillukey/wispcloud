@@ -307,7 +307,7 @@ const cloudflareClassificationInflight = new Map<string, Promise<boolean>>();
 
 // Prevent stalled destinations or SOCKS5 servers from occupying a connection
 // slot indefinitely. Direct failures still proceed to the SOCKS5 fallback.
-const OUTBOUND_CONNECT_TIMEOUT_MS = 10_000;
+const OUTBOUND_CONNECT_TIMEOUT_MS = 3_500;
 
 function createAttemptSignal(parent?: AbortSignal): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(OUTBOUND_CONNECT_TIMEOUT_MS);
@@ -543,7 +543,7 @@ async function connectDirect(
   signal?.addEventListener("abort", closeOnAbort, { once: true });
   try {
     throwIfAborted(signal);
-    socket = connect({ hostname, port }, { allowHalfOpen: true });
+    socket = connect({ hostname, port });
     throwIfAborted(signal);
     await socket.opened;
     throwIfAborted(signal);
@@ -586,8 +586,7 @@ async function connectViaSocks5(
   try {
     throwIfAborted(signal);
     upstreamSocket = connect(
-      { hostname: upstreamHost, port: upstreamPort },
-      { allowHalfOpen: true }
+      { hostname: upstreamHost, port: upstreamPort }
     );
     throwIfAborted(signal);
     await upstreamSocket.opened;

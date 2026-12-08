@@ -642,8 +642,8 @@ async function createOutboundSocket(
 // Cloudflare limits simultaneous outbound connections that are still
 // establishing. Established sockets no longer count toward that limit.
 // Per-WebSocket limits: cap handshakes separately from established streams.
-const MAX_CONNECTING_SOCKETS = 5;
-const MAX_ACTIVE_STREAMS_PER_CLIENT = 64;
+const MAX_CONNECTING_SOCKETS = 15;
+const MAX_ACTIVE_STREAMS_PER_CLIENT = 128;
 
 function makeContinuePacket(streamId: number, remaining: number): Uint8Array {
   const buf = new ArrayBuffer(9);

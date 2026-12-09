@@ -527,20 +527,27 @@ async function shouldUseSocks5First(
   }
 }
 
+function redactNetworkTargets(value: string): string {
+  return value.replace(
+    /\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b|\\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,}\\b/gi,
+    "[host]"
+  );
+}
+
 function describeConnectionError(error: unknown, depth = 0): Record<string, unknown> {
   if (depth > 4) return { message: "Cause chain truncated." };
   if (error instanceof Error) {
     const detail = error as Error & { code?: unknown; cause?: unknown };
     return {
       name: detail.name,
-      message: detail.message,
+      message: redactNetworkTargets(detail.message),
       ...(detail.code !== undefined ? { code: detail.code } : {}),
       ...(detail.cause !== undefined
         ? { cause: describeConnectionError(detail.cause, depth + 1) }
         : {})
     };
   }
-  return { message: String(error) };
+  return { message: redactNetworkTargets(String(error)) };
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -641,7 +648,7 @@ async function createOutboundSocket(
     } catch (error) {
       if (!signal?.aborted) {
         console.error("[WispCloud] SOCKS5-first outbound connection failed.", {
-          destination: `${hostname}:${port}`,
+          destinationPort: port,
           upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),
           upstreamPort: String(env.UPSTREAM_PORT ?? DEFAULT_UPSTREAM_PORT),
           error: describeConnectionError(error)
@@ -659,14 +666,14 @@ async function createOutboundSocket(
     if (signal?.aborted) throw directError;
 
     console.warn("[WispCloud] Direct TCP failed; attempting SOCKS5 fallback.", {
-      destination: `${hostname}:${port}`,
+      destinationPort: port,
       error: describeConnectionError(directError)
     });
 
     try {
       const outbound = await connectViaSocks5(hostname, port, env, createAttemptSignal(signal));
       console.info("[WispCloud] SOCKS5 fallback connected successfully.", {
-        destination: `${hostname}:${port}`
+        destinationPort: port
       });
       return outbound;
     } catch (fallbackError) {
@@ -679,7 +686,7 @@ async function createOutboundSocket(
         upstreamPort: String(env.UPSTREAM_PORT ?? DEFAULT_UPSTREAM_PORT)
       });
       throw new Error(
-        `Direct TCP and SOCKS5 connections both failed for ${hostname}:${port}.`,
+        "Direct TCP and SOCKS5 connections both failed.",
         { cause: fallbackError }
       );
     }

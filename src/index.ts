@@ -284,6 +284,7 @@ const CLOUDFLARE_IPV6_CIDRS = [
 ];
 
 const CLOUDFLARE_DNS_RESOLVER_IPS = new Set(["1.1.1.1", "1.0.0.1"]);
+const SOCKS5_FIRST_HOSTS = new Set(["1.1.1.1", "1.0.0.1", "one.one.one.one"]);
 const DNS_LOOKUP_TIMEOUT_MS = 1500;
 const DNS_CLASSIFICATION_CACHE_TTL_MS = 30_000;
 const DNS_CLASSIFICATION_CACHE_MAX_ENTRIES = 256;
@@ -473,10 +474,12 @@ async function shouldUseSocks5First(
   hostname: string,
   signal?: AbortSignal
 ): Promise<boolean> {
-  if (isCloudflareAddress(hostname)) return true;
+  const normalizedHost = hostname.trim().replace(/\\.$/, "").toLowerCase();
+  if (SOCKS5_FIRST_HOSTS.has(normalizedHost) || isCloudflareAddress(normalizedHost)) {
+    return true;
+  }
 
   // A syntactically valid non-Cloudflare IP literal needs no DNS lookup.
-  const normalizedHost = hostname.trim().replace(/\\.$/, "").toLowerCase();
   if (parseIPv4(normalizedHost) !== null || parseIPv6(normalizedHost) !== null) {
     return false;
   }

@@ -527,6 +527,22 @@ async function shouldUseSocks5First(
   }
 }
 
+function describeConnectionError(error: unknown, depth = 0): Record<string, unknown> {
+  if (depth > 4) return { message: "Cause chain truncated." };
+  if (error instanceof Error) {
+    const detail = error as Error & { code?: unknown; cause?: unknown };
+    return {
+      name: detail.name,
+      message: detail.message,
+      ...(detail.code !== undefined ? { code: detail.code } : {}),
+      ...(detail.cause !== undefined
+        ? { cause: describeConnectionError(detail.cause, depth + 1) }
+        : {})
+    };
+  }
+  return { message: String(error) };
+}
+
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
@@ -619,8 +635,20 @@ async function createOutboundSocket(
   signal?: AbortSignal
 ): Promise<OutboundConnection> {
   if (await shouldUseSocks5First(hostname, signal)) {
-    // Bound both TCP establishment and the SOCKS5 negotiation itself.
-    return connectViaSocks5(hostname, port, env, createAttemptSignal(signal));
+    // Cloudflare destinations use the configured SOCKS5 route directly.
+    try {
+      return await connectViaSocks5(hostname, port, env, createAttemptSignal(signal));
+    } catch (error) {
+      if (!signal?.aborted) {
+        console.error("[WispCloud] SOCKS5-first outbound connection failed.", {
+          destination: `${hostname}:${port}`,
+          upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),
+          upstreamPort: String(env.UPSTREAM_PORT ?? DEFAULT_UPSTREAM_PORT),
+          error: describeConnectionError(error)
+        });
+      }
+      throw error;
+    }
   }
 
   throwIfAborted(signal);
@@ -630,11 +658,28 @@ async function createOutboundSocket(
     // A client cancellation must not trigger a second outbound attempt.
     if (signal?.aborted) throw directError;
 
+    console.warn("[WispCloud] Direct TCP failed; attempting SOCKS5 fallback.", {
+      destination: `${hostname}:${port}`,
+      error: describeConnectionError(directError)
+    });
+
     try {
-      return await connectViaSocks5(hostname, port, env, createAttemptSignal(signal));
+      const outbound = await connectViaSocks5(hostname, port, env, createAttemptSignal(signal));
+      console.info("[WispCloud] SOCKS5 fallback connected successfully.", {
+        destination: `${hostname}:${port}`
+      });
+      return outbound;
     } catch (fallbackError) {
+      if (signal?.aborted) throw fallbackError;
+      console.error("[WispCloud] Both direct TCP and SOCKS5 failed.", {
+        destination: `${hostname}:${port}`,
+        directError: describeConnectionError(directError),
+        socks5Error: describeConnectionError(fallbackError),
+        upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),
+        upstreamPort: String(env.UPSTREAM_PORT ?? DEFAULT_UPSTREAM_PORT)
+      });
       throw new Error(
-        `Direct TCP connection to ${hostname}:${port} failed, and SOCKS5 fallback also failed.`,
+        `Direct TCP and SOCKS5 connections both failed for ${hostname}:${port}.`,
         { cause: fallbackError }
       );
     }

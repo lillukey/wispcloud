@@ -529,11 +529,10 @@ async function shouldUseSocks5First(
 
 function redactNetworkTargets(value: string): string {
   return value.replace(
-    /\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b|\\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,}\\b/gi,
+    /\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b/gi,
     "[host]"
   );
 }
-
 function describeConnectionError(error: unknown, depth = 0): Record<string, unknown> {
   if (depth > 4) return { message: "Cause chain truncated." };
   if (error instanceof Error) {

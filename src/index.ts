@@ -678,7 +678,7 @@ async function createOutboundSocket(
     } catch (fallbackError) {
       if (signal?.aborted) throw fallbackError;
       console.error("[WispCloud] Both direct TCP and SOCKS5 failed.", {
-        destination: `${hostname}:${port}`,
+        destinationPort: port,
         directError: describeConnectionError(directError),
         socks5Error: describeConnectionError(fallbackError),
         upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),

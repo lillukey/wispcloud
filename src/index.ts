@@ -1,7 +1,7 @@
 import { connect } from "cloudflare:sockets";
 import { verifyWispTicket } from "./auth.js";
 import { resolvePublicDestination } from "./security.js";
-import { encodeSocks5Connect, makeContinuePacket, makeClosePacket, makeDataPacket } from "./protocol.js";
+import { appendPendingData, encodeSocks5Connect, makeContinuePacket, makeClosePacket, makeDataPacket } from "./protocol.js";
 
 interface OutboundConnection {
   socket: Socket;
@@ -12,6 +12,7 @@ interface StreamEntry {
   writer: WritableStreamDefaultWriter<Uint8Array>;
   socket: Socket;
   readable: ReadableStream<Uint8Array>;
+  writeChain: Promise<void>;
   closed: boolean;
 }
 
@@ -803,6 +804,8 @@ export default {
 
     const streams = new Map<number, StreamEntry>();
     const pendingConnections = new Map<number, AbortController>();
+    const pendingData = new Map<number, { chunks: Uint8Array[]; byteLength: number }>();
+    const MAX_PENDING_DATA_BYTES = 1_048_576;
     const decoder = new TextDecoder();
     let connectingSockets = 0;
     let clientReleased = false;
@@ -859,6 +862,7 @@ export default {
       if (packetType === PKT_CONNECT) {
         if (
           bytes.byteLength < 8 ||
+          streamId === 0 ||
           streams.has(streamId) ||
           pendingConnections.has(streamId)
         ) {
@@ -908,9 +912,20 @@ export default {
           throwIfAborted(connectionController.signal);
 
           const writer = socket.writable.getWriter();
-          entry = { writer, socket, readable: outbound.readable, closed: false };
+          entry = { writer, socket, readable: outbound.readable, writeChain: Promise.resolve(), closed: false };
           streams.set(streamId, entry);
           pendingConnections.delete(streamId);
+
+          // Wisp permits DATA immediately after CONNECT. Preserve those frames
+          // in arrival order while DNS/TCP setup is still pending.
+          const earlyData = pendingData.get(streamId);
+          if (earlyData) {
+            pendingData.delete(streamId);
+            for (const chunk of earlyData.chunks) {
+              entry.writeChain = entry.writeChain.then(() => writer.write(chunk));
+            }
+            await entry.writeChain;
+          }
 
           // connect() can return before the TCP handshake completes.
           // Await opened so asynchronous destination/runtime errors are caught.
@@ -952,6 +967,7 @@ export default {
             sendClose(streamId, 0x04);
           }
         } finally {
+          pendingData.delete(streamId);
           if (pendingConnections.get(streamId) === connectionController) {
             pendingConnections.delete(streamId);
           }
@@ -962,10 +978,27 @@ export default {
 
       if (packetType === PKT_DATA) {
         const entry = streams.get(streamId);
-        if (!entry || entry.closed) return;
+        if (!entry || entry.closed) {
+          const pending = pendingConnections.get(streamId);
+          if (pending) {
+            const queue = pendingData.get(streamId) ?? { chunks: [], byteLength: 0 };
+            if (!appendPendingData(queue, bytes.subarray(5), MAX_PENDING_DATA_BYTES)) {
+              pendingData.delete(streamId);
+              pending.abort();
+              sendClose(streamId, 0x49);
+              return;
+            }
+            pendingData.set(streamId, queue);
+          }
+          return;
+        }
 
+        // Serialize writes so concurrent WebSocket message callbacks cannot
+        // reorder DATA frames for a single TCP stream.
+        const write = entry.writeChain.then(() => entry.writer.write(bytes.subarray(5)));
+        entry.writeChain = write;
         try {
-          await entry.writer.write(bytes.subarray(5));
+          await write;
           if (!entry.closed && streams.get(streamId) === entry) {
             server.send(makeContinuePacket(streamId, BUFFER_SIZE));
           }
@@ -978,6 +1011,8 @@ export default {
       if (packetType === PKT_CLOSE) {
         // Cancel a connection still resolving/connecting/negotiating SOCKS5.
         pendingConnections.get(streamId)?.abort();
+        pendingConnections.delete(streamId);
+        pendingData.delete(streamId);
         // The peer already sent CLOSE; clean up without echoing another CLOSE.
         closeStream(streamId, bytes.byteLength >= 6 ? view.getUint8(5) : 0x01, false);
       }
@@ -988,6 +1023,7 @@ export default {
       for (const controller of pendingConnections.values()) {
         controller.abort();
       }
+      pendingData.clear();
       for (const streamId of Array.from(streams.keys())) {
         closeStream(streamId, 0x01, false);
       }

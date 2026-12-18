@@ -137,6 +137,11 @@ export function ipAddressBytes(address) {
   }
   throw new Error("SOCKS5 destination must be a validated IP address.");
 }
+const destinationDnsCache = new Map();
+const destinationDnsInflight = new Map();
+const DNS_CACHE_TTL_MS = 30_000;
+const DNS_CACHE_MAX_ENTRIES = 512;
+
 export async function resolvePublicDestination(input, port, options = {}) {
   if (!Number.isInteger(port) || (port !== 80 && port !== 443)) {
     throw new Error("Only destination ports 80 and 443 are permitted.");
@@ -145,30 +150,54 @@ export async function resolvePublicDestination(input, port, options = {}) {
   if (parseIPv4(hostname) || parseIPv6(hostname) !== null) {
     return { hostname, address: hostname };
   }
+  const cached = destinationDnsCache.get(hostname);
+  if (options.cache !== false && cached && cached.expiresAt > Date.now()) {
+    return { hostname, address: cached.address };
+  }
   const fetchImpl = options.fetchImpl || fetch;
   const timeoutMs = options.timeoutMs || 2500;
-  const lookups = await Promise.all([1, 28].map(async type => {
-    const url = new URL("https://cloudflare-dns.com/dns-query");
-    url.searchParams.set("name", hostname);
-    url.searchParams.set("type", String(type));
-    const response = await fetchImpl(url.toString(), {
-      method: "GET",
-      headers: { Accept: "application/dns-json" },
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs)
-    });
-    if (!response.ok) throw new Error("Destination DNS lookup failed.");
-    const result = await response.json();
-    if (!result || result.Status !== 0) throw new Error("Destination DNS lookup failed.");
-    return (Array.isArray(result.Answer) ? result.Answer : [])
-      .filter(answer => answer.type === type && typeof answer.data === "string")
-      .map(answer => answer.data.trim());
-  }));
-  const addresses = [...new Set(lookups.flat())];
-  if (addresses.length === 0) throw new Error("Destination hostname did not resolve.");
-  for (const address of addresses) {
-    if (!isPublicIp(address)) throw new Error("Destination resolved to a non-public IP.");
+  let lookup = options.cache === false ? null : destinationDnsInflight.get(hostname);
+  if (!lookup) {
+    lookup = (async () => {
+      const lookups = await Promise.all([1, 28].map(async type => {
+        const url = new URL("https://cloudflare-dns.com/dns-query");
+        url.searchParams.set("name", hostname);
+        url.searchParams.set("type", String(type));
+        const response = await fetchImpl(url.toString(), {
+          method: "GET",
+          headers: { Accept: "application/dns-json" },
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (!response.ok) throw new Error("Destination DNS lookup failed.");
+        const result = await response.json();
+        if (!result || result.Status !== 0) throw new Error("Destination DNS lookup failed.");
+        return (Array.isArray(result.Answer) ? result.Answer : [])
+          .filter(answer => answer.type === type && typeof answer.data === "string")
+          .map(answer => answer.data.trim());
+      }));
+      const addresses = [...new Set(lookups.flat())];
+      if (addresses.length === 0) throw new Error("Destination hostname did not resolve.");
+      for (const address of addresses) {
+        if (!isPublicIp(address)) throw new Error("Destination resolved to a non-public IP.");
+      }
+      return addresses.find(parseIPv4) || addresses[0];
+    })();
+    if (options.cache !== false) destinationDnsInflight.set(hostname, lookup);
   }
-  const address = addresses.find(parseIPv4) || addresses[0];
-  return { hostname, address };
+  try {
+    const address = await lookup;
+    if (options.cache !== false) {
+      if (destinationDnsCache.size >= DNS_CACHE_MAX_ENTRIES) {
+        const oldest = destinationDnsCache.keys().next().value;
+        if (oldest !== undefined) destinationDnsCache.delete(oldest);
+      }
+      destinationDnsCache.set(hostname, { address, expiresAt: Date.now() + DNS_CACHE_TTL_MS });
+    }
+    return { hostname, address };
+  } finally {
+    if (options.cache !== false && destinationDnsInflight.get(hostname) === lookup) {
+      destinationDnsInflight.delete(hostname);
+    }
+  }
 }

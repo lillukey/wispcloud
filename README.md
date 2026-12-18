@@ -52,6 +52,7 @@ Run npm test for the Node-native unit suite. It covers signature validation,
 ticket claims, DNS/private-address rejection, port restrictions, Wisp packet
 framing, and SOCKS5 IPv4/IPv6 address encoding.
 
-Cloudflare socket execution, WebSocket protocol negotiation, and the deployed
-network path still require wrangler dev or a real deployment plus browser
-integration tests. Unit tests cannot establish those runtime behaviors.
+CI also runs `wrangler deploy --dry-run` to compile and bundle the Worker without
+publishing it. Cloudflare socket execution, WebSocket protocol negotiation, and
+the deployed network path still require a real deployment plus browser
+integration tests. A dry run and unit tests cannot establish those runtime behaviors.

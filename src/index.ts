@@ -39,10 +39,7 @@ interface Env {
   AUTH_AUDIENCE?: string;
 }
 
-const DEFAULT_ALLOWED_ORIGINS = [
-  "https://lillukey.github.io",
-  "https://streamjet.lucas0li0825.workers.dev"
-];
+const DEFAULT_ALLOWED_ORIGINS: string[] = [];
 
 function isAllowedOrigin(request: Request, env: Env): boolean {
   const origin = request.headers.get("Origin");

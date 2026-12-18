@@ -1,0 +1,56 @@
+# WispCloud for Halcyon
+
+Cloudflare Worker TCP relay for Halcyon's libcurl/Wisp transport. This branch
+keeps the existing SOCKS5 upstream and adds signed-ticket authentication and
+destination validation before outbound TCP sockets are opened.
+
+## Security model
+
+- The Worker accepts WebSocket upgrades only at /wisp/<ticket>/.
+- The WebSocket Origin must exactly match an entry in ALLOWED_ORIGINS.
+- The ticket is a short-lived Ed25519 JWT minted by the authenticated Halcyon
+  backend. The Worker receives only the raw public key in AUTH_PUBLIC_KEY.
+- The ticket binds issuer, audience, expiry, subject/session identifiers, and
+  the exact browser Origin. Tickets are valid for at most 10 minutes; Halcyon
+  defaults to 5 minutes.
+- TCP destinations are restricted to ports 80 and 443. DNS A and AAAA results
+  are checked, every returned address must be public, and the Worker connects
+  to the validated numeric address rather than resolving the original hostname
+  a second time.
+- UDP is disabled. Private, loopback, link-local, reserved, documentation,
+  multicast, and special-use address space is rejected.
+- Existing SOCKS5 direct/fallback routing is retained, but the SOCKS5 CONNECT
+  target is the same validated IP literal.
+- Per-WebSocket stream and pending-connection limits are enforced. Per-IP
+  upgrade counters are best-effort per Worker isolate, not global quotas. Use
+  Cloudflare Rate Limiting or a Durable Object for globally coordinated limits.
+
+Tickets can be reused until expiry; no KV/Durable Object lookup is required on
+the hot path. The ticket cannot be used from a different Origin.
+
+## Setup
+
+1. Run node scripts/generate-wisp-keys.mjs.
+2. Set the private value as Render env HALCYON_WISP_SIGNING_PRIVATE_KEY_B64.
+   Keep it private.
+3. Set the public value as the Worker variable AUTH_PUBLIC_KEY.
+4. Set ALLOWED_ORIGINS to the exact Halcyon page Origins (comma-separated).
+5. Set Halcyon's HALCYON_WISP_URL to the deployed Worker base URL, ending in
+   /wisp/, e.g. wss://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev/wisp/.
+6. Deploy with npx wrangler deploy, then test a real Halcyon session before
+   making the Worker the only Wisp endpoint.
+
+Worker vars: AUTH_PUBLIC_KEY, AUTH_ISSUER (default halcyon), AUTH_AUDIENCE
+(default wispcloud), and ALLOWED_ORIGINS.
+SOCKS5 bindings: UPSTREAM_HOST, UPSTREAM_PORT, UPSTREAM_USER, UPSTREAM_PASS.
+Set SOCKS5 credentials using wrangler secret put, not committed vars.
+
+## Tests
+
+Run npm test for the Node-native unit suite. It covers signature validation,
+ticket claims, DNS/private-address rejection, port restrictions, Wisp packet
+framing, and SOCKS5 IPv4/IPv6 address encoding.
+
+Cloudflare socket execution, WebSocket protocol negotiation, and the deployed
+network path still require wrangler dev or a real deployment plus browser
+integration tests. Unit tests cannot establish those runtime behaviors.

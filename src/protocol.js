@@ -35,3 +35,16 @@ export function encodeSocks5Connect(host, port) {
   out[out.length - 2] = (port >> 8) & 0xff; out[out.length - 1] = port & 0xff;
   return out;
 }
+
+/** Queue early DATA frames while a CONNECT is still resolving/opening.
+ * Copies payload bytes so the caller can safely reuse its WebSocket frame.
+ */
+export function appendPendingData(pending, payload, maxBytes, maxPackets = 128) {
+  const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
+  if (pending.chunks.length >= maxPackets || pending.byteLength + bytes.byteLength > maxBytes) {
+    return false;
+  }
+  pending.chunks.push(bytes.slice());
+  pending.byteLength += bytes.byteLength;
+  return true;
+}

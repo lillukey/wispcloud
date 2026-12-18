@@ -324,7 +324,7 @@ function parseIPv4(value: string): number | null {
 
   let result = 0;
   for (const octet of octets) {
-    if (!/^\\d{1,3}$/.test(octet)) return null;
+    if (!/^\d{1,3}$/.test(octet)) return null;
     const parsed = Number(octet);
     if (parsed < 0 || parsed > 255) return null;
     result = (result * 256) + parsed;
@@ -354,7 +354,7 @@ function ipv4MatchesCidr(address: string, cidr: string): boolean {
 }
 
 function parseIPv6(value: string): bigint | null {
-  let address = value.toLowerCase().replace(/^\\[|\\]$/g, "");
+  let address = value.toLowerCase().replace(/^\[|\]$/g, "");
   if (!address || address.includes("%")) return null;
 
   // Convert an embedded dotted-quad suffix into its two hexadecimal groups.
@@ -429,7 +429,7 @@ function ipv6MatchesCidr(address: string, cidr: string): boolean {
 }
 
 function isCloudflareAddress(value: string): boolean {
-  const address = value.trim().replace(/^\\[|\\]$/g, "").toLowerCase();
+  const address = value.trim().replace(/^\[|\]$/g, "").toLowerCase();
   if (CLOUDFLARE_DNS_RESOLVER_IPS.has(address)) return true;
 
   if (parseIPv4(address) !== null) {
@@ -477,7 +477,7 @@ async function shouldUseSocks5First(
   hostname: string,
   signal?: AbortSignal
 ): Promise<boolean> {
-  const normalizedHost = hostname.trim().replace(/\\.$/, "").toLowerCase();
+  const normalizedHost = hostname.trim().replace(/\.$/, "").toLowerCase();
   if (SOCKS5_FIRST_HOSTS.has(normalizedHost) || isCloudflareAddress(normalizedHost)) {
     return true;
   }

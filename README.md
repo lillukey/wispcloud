@@ -11,8 +11,7 @@ destination validation before outbound TCP sockets are opened.
 - The ticket is a short-lived Ed25519 JWT minted by the authenticated Halcyon
   backend. The Worker receives only the raw public key in AUTH_PUBLIC_KEY.
 - The ticket binds issuer, audience, expiry, subject/session identifiers, and
-  the exact browser Origin. Tickets are valid for at most 10 minutes; Halcyon
-  defaults to 5 minutes.
+  the exact browser Origin. Tickets are valid for at most 2 minutes.
 - TCP destinations are restricted to ports 80 and 443. DNS A and AAAA results
   are checked, every returned address must be public, and the Worker connects
   to the validated numeric address rather than resolving the original hostname
@@ -34,9 +33,11 @@ the hot path. The ticket cannot be used from a different Origin.
 2. Set the private value as Render env HALCYON_WISP_SIGNING_PRIVATE_KEY_B64.
    Keep it private.
 3. Set the public value as the Worker variable AUTH_PUBLIC_KEY.
-4. Set ALLOWED_ORIGINS to the exact Halcyon page Origins (comma-separated).
+4. Set ALLOWED_ORIGINS to the exact Halcyon page Origins (comma-separated). It is intentionally empty by default; the Worker rejects all browser Origins until this is configured.
 5. Set Halcyon's HALCYON_WISP_URL to the deployed Worker base URL, ending in
-   /wisp/, e.g. wss://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev/wisp/.
+   /wisp/, e.g. wss://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev/wisp/. Set
+   HALCYON_WISP_SIGNING_PRIVATE_KEY_B64 in Render to the private value generated
+   by the script; never put it in this repository or Worker configuration.
 6. Deploy with npx wrangler deploy, then test a real Halcyon session before
    making the Worker the only Wisp endpoint.
 

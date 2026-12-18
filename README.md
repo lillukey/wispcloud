@@ -29,22 +29,28 @@ the hot path. The ticket cannot be used from a different Origin.
 
 ## Setup
 
-1. Run node scripts/generate-wisp-keys.mjs.
-2. Set the private value as Render env HALCYON_WISP_SIGNING_PRIVATE_KEY_B64.
-   Keep it private.
-3. Set the public value as the Worker variable AUTH_PUBLIC_KEY.
-4. Set ALLOWED_ORIGINS to the exact Halcyon page Origins (comma-separated). It is intentionally empty by default; the Worker rejects all browser Origins until this is configured.
-5. Set Halcyon's HALCYON_WISP_URL to the deployed Worker base URL, ending in
-   /wisp/, e.g. wss://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev/wisp/. Set
-   HALCYON_WISP_SIGNING_PRIVATE_KEY_B64 in Render to the private value generated
-   by the script; never put it in this repository or Worker configuration.
-6. Deploy with npx wrangler deploy, then test a real Halcyon session before
+1. Run `node scripts/generate-wisp-keys.mjs` locally. Keep the private output
+   secret; only the public output belongs in Cloudflare.
+2. Ensure Halcyon's existing access gate is enabled with either
+   `HALCYON_PASSWORD` or `HALCYON_POW=1`. The ticket endpoint deliberately
+   refuses to issue tickets when the gate is disabled.
+3. Set the private value as Render env
+   `HALCYON_WISP_SIGNING_PRIVATE_KEY_B64`. Set the public value as the Worker
+   variable `AUTH_PUBLIC_KEY`.
+4. Set `ALLOWED_ORIGINS` to the exact Halcyon page Origins (comma-separated).
+   It is intentionally empty by default; the Worker rejects all browser Origins
+   until this is configured.
+5. Set Halcyon's `HALCYON_WISP_URL` to the deployed Worker base URL, ending in
+   `/wisp/`, e.g. `wss://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev/wisp/`.
+6. Run `npx wrangler deploy --dry-run` to validate the bundle, then deploy with
+   `npx wrangler deploy`. Test a real authenticated Halcyon session before
    making the Worker the only Wisp endpoint.
 
-Worker vars: AUTH_PUBLIC_KEY, AUTH_ISSUER (default halcyon), AUTH_AUDIENCE
-(default wispcloud), and ALLOWED_ORIGINS.
-SOCKS5 bindings: UPSTREAM_HOST, UPSTREAM_PORT, UPSTREAM_USER, UPSTREAM_PASS.
-Set SOCKS5 credentials using wrangler secret put, not committed vars.
+Worker vars: `AUTH_PUBLIC_KEY`, `AUTH_ISSUER` (default halcyon),
+`AUTH_AUDIENCE` (default wispcloud), and `ALLOWED_ORIGINS`.
+SOCKS5 bindings: `UPSTREAM_HOST`, `UPSTREAM_PORT`, `UPSTREAM_USER`,
+`UPSTREAM_PASS`. Set SOCKS5 credentials using `wrangler secret put`, not
+committed vars.
 
 ## Tests
 

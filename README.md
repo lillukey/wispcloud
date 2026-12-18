@@ -41,7 +41,7 @@ the hot path. The ticket cannot be used from a different Origin.
    It is intentionally empty by default; the Worker rejects all browser Origins
    until this is configured.
 5. Set Halcyon's `HALCYON_WISP_URL` to the deployed Worker base URL, ending in
-   `/wisp/`, e.g. `wss://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev/wisp/`.
+   `/wisp/`, e.g. `wss://halcyon-wispcloud.YOUR-SUBDOMAIN.workers.dev/wisp/`.
 6. Run `npx wrangler deploy --dry-run` to validate the bundle, then deploy with
    `npx wrangler deploy`. Test a real authenticated Halcyon session before
    making the Worker the only Wisp endpoint.

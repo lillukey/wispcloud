@@ -1,4 +1,7 @@
 import { connect } from "cloudflare:sockets";
+import { verifyWispTicket } from "./auth.js";
+import { resolvePublicDestination } from "./security.js";
+import { encodeSocks5Connect, makeContinuePacket, makeClosePacket, makeDataPacket } from "./protocol.js";
 
 interface OutboundConnection {
   socket: Socket;
@@ -31,6 +34,9 @@ interface Env {
   UPSTREAM_USER?: string;
   UPSTREAM_PASS?: string;
   ALLOWED_ORIGINS?: string;
+  AUTH_PUBLIC_KEY?: string;
+  AUTH_ISSUER?: string;
+  AUTH_AUDIENCE?: string;
 }
 
 const DEFAULT_ALLOWED_ORIGINS = [
@@ -41,6 +47,13 @@ const DEFAULT_ALLOWED_ORIGINS = [
 function isAllowedOrigin(request: Request, env: Env): boolean {
   const origin = request.headers.get("Origin");
   if (!origin) return false;
+  let parsed: URL;
+  try { parsed = new URL(origin); } catch { return false; }
+  if (parsed.origin !== origin || parsed.username || parsed.password) return false;
+  if (parsed.protocol !== "https:" &&
+      !(parsed.protocol === "http:" && ["localhost", "127.0.0.1"].includes(parsed.hostname))) {
+    return false;
+  }
 
   const configuredOrigins = String(env.ALLOWED_ORIGINS ?? "")
     .split(",")
@@ -49,7 +62,6 @@ function isAllowedOrigin(request: Request, env: Env): boolean {
   const allowedOrigins = configuredOrigins.length > 0
     ? configuredOrigins
     : DEFAULT_ALLOWED_ORIGINS;
-
   return allowedOrigins.includes(origin);
 }
 
@@ -169,12 +181,10 @@ async function negotiateSocks5(
       throw new Error("SOCKS5 destination hostname must encode to 1–255 bytes.");
     }
 
-    const connectFrame = new Uint8Array(7 + hostBytes.byteLength);
-    connectFrame.set([0x05, 0x01, 0x00, 0x03, hostBytes.byteLength], 0);
-    connectFrame.set(hostBytes, 5);
-    connectFrame[5 + hostBytes.byteLength] = (port >> 8) & 0xff;
-    connectFrame[6 + hostBytes.byteLength] = port & 0xff;
-    await writer.write(connectFrame);
+    // The destination has already passed public-IP validation. Send its
+    // numeric IP to SOCKS5 (ATYP 1/4), never the hostname, to avoid a second
+    // DNS resolution that could be rebound to a private address.
+    await writer.write(encodeSocks5Connect(hostname, port));
 
     // Read only the fixed reply header, then exactly the address and port
     // bytes indicated by ATYP. readExact preserves any subsequent payload.
@@ -701,46 +711,89 @@ async function createOutboundSocket(
 const MAX_CONNECTING_SOCKETS = 15;
 const MAX_ACTIVE_STREAMS_PER_CLIENT = 128;
 
-function makeContinuePacket(streamId: number, remaining: number): Uint8Array {
-  const buf = new ArrayBuffer(9);
-  const view = new DataView(buf);
-  view.setUint8(0, PKT_CONTINUE);
-  view.setUint32(1, streamId, true);
-  view.setUint32(5, remaining, true);
-  return new Uint8Array(buf);
+// Best-effort per-isolate WebSocket abuse controls. These counters are not a
+// globally shared quota; use Cloudflare Rate Limiting/DO for account-wide caps.
+const MAX_ACTIVE_WS_PER_IP = 4;
+const MAX_WS_UPGRADES_PER_MINUTE = 30;
+const MAX_TRACKED_CLIENT_IPS = 2048;
+const clientAdmission = new Map<string, { windowStart: number; upgrades: number; active: number }>();
+
+function admitClient(ip: string): boolean {
+  const now = Date.now();
+  let state = clientAdmission.get(ip);
+  if (!state) {
+    if (clientAdmission.size >= MAX_TRACKED_CLIENT_IPS) {
+      for (const [key, entry] of clientAdmission) {
+        if (entry.active === 0 && now - entry.windowStart > 60_000) clientAdmission.delete(key);
+      }
+      if (clientAdmission.size >= MAX_TRACKED_CLIENT_IPS) return false;
+    }
+    state = { windowStart: now, upgrades: 0, active: 0 };
+    clientAdmission.set(ip, state);
+  }
+  if (now - state.windowStart >= 60_000) {
+    state.windowStart = now;
+    state.upgrades = 0;
+  }
+  if (state.upgrades >= MAX_WS_UPGRADES_PER_MINUTE || state.active >= MAX_ACTIVE_WS_PER_IP) return false;
+  state.upgrades++;
+  state.active++;
+  return true;
 }
 
-function makeClosePacket(streamId: number, reason: number): Uint8Array {
-  const buf = new ArrayBuffer(6);
-  const view = new DataView(buf);
-  view.setUint8(0, PKT_CLOSE);
-  view.setUint32(1, streamId, true);
-  view.setUint8(5, reason);
-  return new Uint8Array(buf);
+function releaseClient(ip: string): void {
+  const state = clientAdmission.get(ip);
+  if (state) state.active = Math.max(0, state.active - 1);
 }
 
-function makeDataPacket(streamId: number, payload: Uint8Array): Uint8Array {
-  const out = new Uint8Array(5 + payload.byteLength);
-  const view = new DataView(out.buffer);
-  view.setUint8(0, PKT_DATA);
-  view.setUint32(1, streamId, true);
-  out.set(payload, 5);
-  return out;
-}
+
 
 export default {
   async fetch(
     request: Request,
     env: Env
   ): Promise<Response> {
+    const url = new URL(request.url);
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-      return new Response("Wisp Worker Backup Ready", { status: 200 });
+      if (url.pathname === "/healthz") {
+        return new Response("ok\\n", {
+          status: 200,
+          headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }
+        });
+      }
+      return new Response("WebSocket upgrade required.", { status: 426 });
     }
 
-    // Browsers always send Origin for WebSocket handshakes. Reject unknown
-    // origins to reduce cross-site WebSocket hijacking and drive-by use.
+    // Require the ticket in a path segment because the Wisp transport requires
+    // its endpoint to end with a slash. The short-lived JWT is checked at every
+    // WebSocket upgrade; query-string or anonymous upgrades are never accepted.
+    const ticketPath = url.pathname.match(/^\\/wisp\\/([^/]+)\\/$/);
+    if (!ticketPath || ticketPath[1].length > 4096) {
+      return new Response("A Wisp ticket is required.", { status: 401 });
+    }
+
     if (!isAllowedOrigin(request, env)) {
-      return new Response("WebSocket origin is not allowed.", { status: 403 });
+      return new Response("WebSocket Origin is not allowed.", { status: 403 });
+    }
+    const origin = request.headers.get("Origin")!;
+    const ticket = await verifyWispTicket(ticketPath[1], {
+      publicKey: env.AUTH_PUBLIC_KEY,
+      issuer: env.AUTH_ISSUER || "halcyon",
+      audience: env.AUTH_AUDIENCE || "wispcloud",
+      origin
+    });
+    if (!ticket) {
+      return new Response("Wisp ticket is invalid or expired.", { status: 401 });
+    }
+
+    // CF-Connecting-IP is injected by Cloudflare. This map is per isolate and
+    // intentionally only a coarse local guard, not a substitute for edge rules.
+    const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
+    if (!admitClient(clientIp)) {
+      return new Response("Too many Wisp connections.", {
+        status: 429,
+        headers: { "Retry-After": "60", "Cache-Control": "no-store" }
+      });
     }
 
     const pair = new WebSocketPair();
@@ -755,6 +808,12 @@ export default {
     const pendingConnections = new Map<number, AbortController>();
     const decoder = new TextDecoder();
     let connectingSockets = 0;
+    let clientReleased = false;
+    const releaseThisClient = () => {
+      if (clientReleased) return;
+      clientReleased = true;
+      releaseClient(clientIp);
+    };
 
     server.send(makeContinuePacket(0, BUFFER_SIZE));
 
@@ -836,10 +895,14 @@ export default {
         let entry: StreamEntry | undefined;
 
         try {
-          // Cloudflare destinations are routed through SOCKS5 first;
-          // all other destinations retain direct-first with SOCKS5 fallback.
+          // Reject non-web ports before DNS. Resolve and validate both A and
+          // AAAA answers, then connect to the validated numeric address so the
+          // socket layer cannot perform a second, rebinding DNS lookup.
+          const destination = await resolvePublicDestination(hostname, port);
+          // Preserve Cloudflare-first SOCKS5 routing and direct-first fallback
+          // for other public destinations, using the exact validated IP.
           const outbound = await createOutboundSocket(
-            hostname,
+            destination.address,
             port,
             env,
             connectionController.signal
@@ -924,6 +987,7 @@ export default {
     });
 
     server.addEventListener("close", () => {
+      releaseThisClient();
       for (const controller of pendingConnections.values()) {
         controller.abort();
       }
@@ -932,6 +996,7 @@ export default {
       }
     });
 
+    server.addEventListener("error", releaseThisClient);
     return new Response(null, { status: 101, webSocket: client });
   },
 };

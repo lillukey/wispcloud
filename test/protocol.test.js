@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { encodeSocks5Connect, makeContinuePacket, makeDataPacket, parseWispPacket } from "../src/protocol.js";
+import { appendPendingData, encodeSocks5Connect, makeContinuePacket, makeDataPacket, parseWispPacket } from "../src/protocol.js";
 
 test("Wisp packet framing uses little-endian stream IDs", () => {
   const packet = parseWispPacket(makeContinuePacket(0x12345678, 128));
@@ -36,4 +36,16 @@ test("Wisp v2 INFO handshake packets are recognized for the v1 fallback", () => 
 test("malformed Wisp packets are rejected", () => {
   assert.throws(() => parseWispPacket(new Uint8Array([1, 2])));
   assert.throws(() => parseWispPacket(new Uint8Array([99, 0, 0, 0, 0])));
+});
+
+test("early DATA buffering is bounded and copies payload bytes", () => {
+  const pending = { chunks: [], byteLength: 0 };
+  const frame = new Uint8Array([1, 2, 3]);
+  assert.equal(appendPendingData(pending, frame, 8, 2), true);
+  frame[0] = 99;
+  assert.deepEqual([...pending.chunks[0]], [1, 2, 3]);
+  assert.equal(appendPendingData(pending, new Uint8Array([4, 5, 6]), 8, 2), true);
+  assert.equal(pending.byteLength, 6);
+  assert.equal(appendPendingData(pending, new Uint8Array([7, 8, 9]), 8, 2), false);
+  assert.equal(pending.chunks.length, 2);
 });

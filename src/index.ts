@@ -756,7 +756,7 @@ export default {
     const url = new URL(request.url);
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       if (url.pathname === "/healthz") {
-        return new Response("ok\\n", {
+        return new Response("ok\n", {
           status: 200,
           headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }
         });
@@ -767,7 +767,7 @@ export default {
     // Require the ticket in a path segment because the Wisp transport requires
     // its endpoint to end with a slash. The short-lived JWT is checked at every
     // WebSocket upgrade; query-string or anonymous upgrades are never accepted.
-    const ticketPath = url.pathname.match(/^\\/wisp\\/([^/]+)\\/$/);
+    const ticketPath = url.pathname.match(/^\/wisp\/([^/]+)\/$/);
     if (!ticketPath || ticketPath[1].length > 4096) {
       return new Response("A Wisp ticket is required.", { status: 401 });
     }

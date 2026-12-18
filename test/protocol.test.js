@@ -1,0 +1,31 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { encodeSocks5Connect, makeContinuePacket, makeDataPacket, parseWispPacket } from "../src/protocol.js";
+
+test("Wisp packet framing uses little-endian stream IDs", () => {
+  const packet = parseWispPacket(makeContinuePacket(0x12345678, 128));
+  assert.equal(packet.type, 0x03);
+  assert.equal(packet.streamId, 0x12345678);
+  assert.equal(new DataView(packet.payload.buffer, packet.payload.byteOffset).getUint32(0, true), 128);
+});
+
+test("DATA framing preserves payload bytes", () => {
+  const packet = parseWispPacket(makeDataPacket(7, new Uint8Array([1, 2, 255])));
+  assert.equal(packet.streamId, 7);
+  assert.deepEqual([...packet.payload], [1, 2, 255]);
+});
+
+test("SOCKS5 CONNECT encodes validated IPv4 and IPv6 literals", () => {
+  assert.deepEqual([...encodeSocks5Connect("93.184.216.34", 443)], [5, 1, 0, 1, 93, 184, 216, 34, 1, 187]);
+  const v6 = encodeSocks5Connect("2606:4700:4700::1111", 80);
+  assert.equal(v6[3], 4);
+  assert.equal(v6.length, 22);
+  assert.equal(v6[20], 0);
+  assert.equal(v6[21], 80);
+  assert.throws(() => encodeSocks5Connect("example.com", 443));
+});
+
+test("malformed Wisp packets are rejected", () => {
+  assert.throws(() => parseWispPacket(new Uint8Array([1, 2])));
+  assert.throws(() => parseWispPacket(new Uint8Array([99, 0, 0, 0, 0])));
+});

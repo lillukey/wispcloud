@@ -25,6 +25,14 @@ test("SOCKS5 CONNECT encodes validated IPv4 and IPv6 literals", () => {
   assert.throws(() => encodeSocks5Connect("example.com", 443));
 });
 
+test("Wisp v2 INFO handshake packets are recognized for the v1 fallback", () => {
+  const info = new Uint8Array([0x05, 0, 0, 0, 0, 0x02, 0x00]);
+  const packet = parseWispPacket(info);
+  assert.equal(packet.type, 0x05);
+  assert.equal(packet.streamId, 0);
+  assert.deepEqual([...packet.payload], [0x02, 0x00]);
+});
+
 test("malformed Wisp packets are rejected", () => {
   assert.throws(() => parseWispPacket(new Uint8Array([1, 2])));
   assert.throws(() => parseWispPacket(new Uint8Array([99, 0, 0, 0, 0])));

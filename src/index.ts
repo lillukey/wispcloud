@@ -6,6 +6,7 @@ import { appendPendingData, encodeSocks5Connect, makeContinuePacket, makeClosePa
 interface OutboundConnection {
   socket: Socket;
   readable: ReadableStream<Uint8Array>;
+  route: "direct" | "socks5";
 }
 
 interface StreamEntry {
@@ -114,7 +115,7 @@ async function negotiateSocks5(
   hostname: string,
   port: number,
   env: Env
-): Promise<OutboundConnection> {
+): Promise<Omit<OutboundConnection, "route">> {
   const reader = socket.readable.getReader();
   const writer = socket.writable.getWriter();
   const readState: SocksReadBuffer = { remaining: new Uint8Array(0) };
@@ -563,10 +564,11 @@ async function shouldUseSocks5First(
 }
 
 function redactNetworkTargets(value: string): string {
-  return value.replace(
-    /\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b/gi,
-    "[host]"
-  );
+  return value
+    .slice(0, 500)
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/gi, "[ip]")
+    .replace(/\b(?:[a-f0-9]{1,4}:){2,}[a-f0-9:.%]*/gi, "[ip]")
+    .replace(/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b/gi, "[host]");
 }
 function describeConnectionError(error: unknown, depth = 0): Record<string, unknown> {
   if (depth > 4) return { message: "Cause chain truncated." };
@@ -607,7 +609,7 @@ async function connectDirect(
     throwIfAborted(signal);
     await socket.opened;
     throwIfAborted(signal);
-    return { socket, readable: socket.readable };
+    return { socket, readable: socket.readable, route: "direct" };
   } catch (error) {
     try { await socket?.close(); } catch {}
     throw error;
@@ -653,7 +655,7 @@ async function connectViaSocks5(
     throwIfAborted(signal);
     const outbound = await negotiateSocks5(upstreamSocket, hostname, port, env);
     throwIfAborted(signal);
-    return outbound;
+    return { ...outbound, route: "socks5" };
   } catch (error) {
     try { await upstreamSocket?.close(); } catch {}
     throw new Error(
@@ -677,7 +679,12 @@ async function createOutboundSocket(
 ): Promise<OutboundConnection> {
   const connectSocks5First = async (): Promise<OutboundConnection> => {
     try {
-      return await connectViaSocks5(hostname, port, env, createAttemptSignal(signal));
+      const outbound = await connectViaSocks5(hostname, port, env, createAttemptSignal(signal));
+      console.info("[WispCloud] Outbound TCP connected.", {
+        route: outbound.route,
+        destinationPort: port
+      });
+      return outbound;
     } catch (error) {
       if (!signal?.aborted) {
         console.error("[WispCloud] SOCKS5-first outbound connection failed.", {
@@ -730,6 +737,10 @@ async function createOutboundSocket(
     }
 
     if (firstResult.type === "connected") {
+      console.info("[WispCloud] Outbound TCP connected.", {
+        route: firstResult.outbound.route,
+        destinationPort: port
+      });
       return firstResult.outbound;
     }
 
@@ -739,14 +750,25 @@ async function createOutboundSocket(
       // A non-Cloudflare or inconclusive DNS result leaves direct TCP preferred.
       if (signal?.aborted) throwIfAborted(signal);
       const directResult = await directAttempt;
-      if (directResult.type === "connected") return directResult.outbound;
+      if (directResult.type === "connected") {
+        console.info("[WispCloud] Outbound TCP connected.", {
+          route: directResult.outbound.route,
+          destinationPort: port
+        });
+        return directResult.outbound;
+      }
       directError = directResult.error;
     }
   } else {
     // A cached non-Cloudflare classification or non-Cloudflare IP literal
     // keeps the normal direct-first behavior.
     try {
-      return await connectDirect(hostname, port, createAttemptSignal(signal));
+      const outbound = await connectDirect(hostname, port, createAttemptSignal(signal));
+      console.info("[WispCloud] Outbound TCP connected.", {
+        route: outbound.route,
+        destinationPort: port
+      });
+      return outbound;
     } catch (error) {
       directError = error;
     }
@@ -978,12 +1000,14 @@ export default {
         connectingSockets++;
         let socket: Socket | undefined;
         let entry: StreamEntry | undefined;
+        let connectionStage = "destination-validation";
 
         try {
           // Reject non-web ports before DNS. Resolve and validate both A and
           // AAAA answers, then connect to the validated numeric address so the
           // socket layer cannot perform a second, rebinding DNS lookup.
           const destination = await resolvePublicDestination(hostname, port);
+          connectionStage = "outbound-connect";
           // Preserve Cloudflare-first SOCKS5 routing and direct-first fallback
           // for other public destinations, using the exact validated IP.
           const outbound = await createOutboundSocket(
@@ -993,7 +1017,12 @@ export default {
             connectionController.signal
           );
           socket = outbound.socket;
+          console.info("[WispCloud] Wisp stream has an outbound TCP connection.", {
+            route: outbound.route,
+            destinationPort: port
+          });
           throwIfAborted(connectionController.signal);
+          connectionStage = "stream-setup";
 
           const writer = socket.writable.getWriter();
           entry = { writer, socket, readable: outbound.readable, writeChain: Promise.resolve(), closed: false };
@@ -1004,6 +1033,7 @@ export default {
           // in arrival order while DNS/TCP setup is still pending.
           const earlyData = pendingData.get(streamId);
           if (earlyData) {
+            connectionStage = "early-data-write";
             pendingData.delete(streamId);
             for (const chunk of earlyData.chunks) {
               entry.writeChain = entry.writeChain.then(() => writer.write(chunk));
@@ -1013,7 +1043,9 @@ export default {
 
           // connect() can return before the TCP handshake completes.
           // Await opened so asynchronous destination/runtime errors are caught.
+          connectionStage = "socket-open";
           await socket.opened;
+          connectionStage = "stream-established";
 
           // The client may close the stream while its handshake is pending.
           if (entry.closed || streams.get(streamId) !== entry) return;
@@ -1040,15 +1072,26 @@ export default {
               try { reader?.releaseLock(); } catch {}
             }
           })();
-        } catch {
+        } catch (error) {
           // Client cancellation is not a connection failure and must not echo CLOSE.
           if (connectionController.signal.aborted) {
+            console.info("[WispCloud] Wisp CONNECT canceled.", {
+              stage: connectionStage,
+              destinationPort: port
+            });
             try { void socket?.close().catch(() => {}); } catch {}
-          } else if (entry && !entry.closed) {
-            closeStream(streamId, 0x04);
-          } else if (!entry) {
-            try { void socket?.close().catch(() => {}); } catch {}
-            sendClose(streamId, 0x04);
+          } else {
+            console.error("[WispCloud] Wisp CONNECT failed.", {
+              stage: connectionStage,
+              destinationPort: port,
+              error: describeConnectionError(error)
+            });
+            if (entry && !entry.closed) {
+              closeStream(streamId, 0x04);
+            } else if (!entry) {
+              try { void socket?.close().catch(() => {}); } catch {}
+              sendClose(streamId, 0x04);
+            }
           }
         } finally {
           pendingData.delete(streamId);

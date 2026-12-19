@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "halcyon-wispcloud",
+  "name": "halcyonwisp",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-02",
   "workers_dev": true,

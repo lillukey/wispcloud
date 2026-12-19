@@ -13,6 +13,16 @@
     "AUTH_ISSUER": "halcyon",
     "AUTH_AUDIENCE": "wispcloud"
   },
+  "previews": {
+    "vars": {
+      "UPSTREAM_HOST": "192.0.2.1",
+      "UPSTREAM_PORT": "1",
+      "ALLOWED_ORIGINS": "",
+      "AUTH_PUBLIC_KEY": "",
+      "AUTH_ISSUER": "halcyon-preview",
+      "AUTH_AUDIENCE": "wispcloud-preview"
+    }
+  },
   "secrets": {
     "required": [
       "UPSTREAM_USER",

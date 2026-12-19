@@ -1,8 +1,10 @@
 # WispCloud for Halcyon
 
-Cloudflare Worker TCP relay for Halcyon's libcurl/Wisp transport. This branch
-keeps the existing SOCKS5 upstream and adds signed-ticket authentication and
-destination validation before outbound TCP sockets are opened.
+Cloudflare Worker TCP relay for Halcyon's libcurl/Wisp transport. Deploy this
+branch as a separate Cloudflare Worker named `halcyonwisp`; do not reuse
+StreamJet's existing `wispcloud` Worker. This branch keeps the existing SOCKS5
+upstream and adds signed-ticket authentication and destination validation
+before outbound TCP sockets are opened.
 
 ## Security model
 
@@ -41,7 +43,7 @@ the hot path. The ticket cannot be used from a different Origin.
    It is intentionally empty by default; the Worker rejects all browser Origins
    until this is configured.
 5. Set Halcyon's `HALCYON_WISP_URL` to the deployed Worker base URL, ending in
-   `/wisp/`, e.g. `wss://halcyon-wispcloud.YOUR-SUBDOMAIN.workers.dev/wisp/`.
+   `/wisp/`, e.g. `wss://halcyonwisp.YOUR-SUBDOMAIN.workers.dev/wisp/`.
 6. Run `npx wrangler deploy --dry-run` to validate the bundle, then deploy with
    `npx wrangler deploy`. Test a real authenticated Halcyon session before
    making the Worker the only Wisp endpoint.
@@ -56,7 +58,8 @@ committed vars.
 
 Run npm test for the Node-native unit suite. It covers signature validation,
 ticket claims, DNS/private-address rejection, port restrictions, Wisp packet
-framing, and SOCKS5 IPv4/IPv6 address encoding.
+framing, SOCKS5 IPv4/IPv6 address encoding, and the dedicated Worker name and
+documented endpoint.
 
 CI also runs `wrangler deploy --dry-run` to compile and bundle the Worker without
 publishing it. Cloudflare socket execution, WebSocket protocol negotiation, and

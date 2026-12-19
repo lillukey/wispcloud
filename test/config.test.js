@@ -16,11 +16,21 @@ test("Halcyon deploys to its dedicated halcyonwisp Worker", () => {
   assert.equal(config.name, "halcyonwisp");
   assert.equal(config.main, "src/index.ts");
   assert.equal(config.workers_dev, true);
+  assert.equal(config.keep_vars, true);
 
   // Keep the secure-by-default authentication and Origin configuration intact.
   assert.equal(config.vars.ALLOWED_ORIGINS, "");
+  assert.equal(config.vars.AUTH_PUBLIC_KEY, "");
   assert.equal(config.vars.AUTH_ISSUER, "halcyon");
   assert.equal(config.vars.AUTH_AUDIENCE, "wispcloud");
+
+  // SOCKS5 credentials must remain secrets, never plain-text vars.
+  assert.deepEqual(config.secrets?.required, [
+    "UPSTREAM_USER",
+    "UPSTREAM_PASS",
+  ]);
+  assert.equal("UPSTREAM_USER" in config.vars, false);
+  assert.equal("UPSTREAM_PASS" in config.vars, false);
 
   assert.match(
     readme,

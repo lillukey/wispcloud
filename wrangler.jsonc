@@ -4,6 +4,7 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-02",
   "workers_dev": true,
+  "keep_vars": true,
   "vars": {
     "UPSTREAM_HOST": "104.164.49.38",
     "UPSTREAM_PORT": "7693",
@@ -11,5 +12,11 @@
     "AUTH_PUBLIC_KEY": "",
     "AUTH_ISSUER": "halcyon",
     "AUTH_AUDIENCE": "wispcloud"
+  },
+  "secrets": {
+    "required": [
+      "UPSTREAM_USER",
+      "UPSTREAM_PASS"
+    ]
   }
 }

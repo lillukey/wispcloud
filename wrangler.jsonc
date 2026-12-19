@@ -23,6 +23,12 @@
       "AUTH_AUDIENCE": "wispcloud-preview"
     }
   },
+  "observability": {
+    "logs": {
+      "enabled": false,
+      "invocation_logs": true
+    }
+  },
   "secrets": {
     "required": [
       "UPSTREAM_USER",

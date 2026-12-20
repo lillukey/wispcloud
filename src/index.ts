@@ -1,4 +1,5 @@
 import { connect } from "cloudflare:sockets"; 
+import { BoundedByteBudget, BoundedConnectionQueue, countUniqueStreamIds } from "./connection-queue.mjs";
 
 interface OutboundConnection {
   socket: Socket;
@@ -61,8 +62,13 @@ interface PendingConnection {
   port: number;
   queuedData: Uint8Array[];
   queuedDataBytes: number;
+  inFlightDataBytes: number;
   firstQueuedDataLogged: boolean;
   startedAt: number;
+  state: "queued" | "connecting";
+  connectStartedAt?: number;
+  setupTimer?: ReturnType<typeof setTimeout>;
+  resolveSetupDeadline?: () => void;
 }
 
 interface StreamEntry {
@@ -73,6 +79,7 @@ interface StreamEntry {
   port: number;
   route: "direct" | "socks5";
   startedAt: number;
+  connectStartedAt: number;
   connectedAt: number;
   clientToDestinationBytes: number;
   destinationToClientBytes: number;
@@ -89,7 +96,7 @@ const PKT_CONTINUE = 0x03;
 const PKT_CLOSE = 0x04;
 const PKT_INFO = 0x05;
 
-const BUILD_ID = "2026-12-20-wisp-hardening-v4";
+const BUILD_ID = "2026-12-20-wisp-queue-v2";
 
 const STREAM_TCP = 0x01;
 // Wisp v1 clients may send up to BUFFER_SIZE DATA packets immediately after
@@ -609,6 +616,18 @@ async function createOutboundSocket(
 // invocation. Keep this cap aligned so attempts do not pile up behind the
 // platform limit.
 const MAX_CONNECTING_SOCKETS = 6;
+const MAX_QUEUED_CONNECTIONS = 64;
+const CONNECT_QUEUE_TIMEOUT_MS = 30_000;
+const CONNECTION_SETUP_TIMEOUT_MS = 15_000;
+const MAX_PENDING_DATA_BYTES_PER_SESSION = 8 * 1024 * 1024;
+const MAX_PENDING_DATA_BYTES_PER_ISOLATE = 16 * 1024 * 1024;
+
+// This is an isolate-local resource budget only; it is not used for routing
+// or correctness. It prevents concurrent WebSocket sessions sharing an
+// isolate from each independently consuming their full per-session allowance.
+const pendingDataBudgetPerIsolate = new BoundedByteBudget(
+  MAX_PENDING_DATA_BYTES_PER_ISOLATE
+);
 const MAX_ACTIVE_STREAMS_PER_CLIENT = 128;
 
 function makeContinuePacket(streamId: number, remaining: number): Uint8Array {
@@ -696,7 +715,39 @@ export default {
     const streams = new Map<number, StreamEntry>();
     const pendingConnections = new Map<number, PendingConnection>();
     const decoder = new TextDecoder();
-    let connectingSockets = 0;
+    const pendingDataBudgetPerSession = new BoundedByteBudget(
+      MAX_PENDING_DATA_BYTES_PER_SESSION
+    );
+
+    const reservePendingData = (bytes: number): boolean => {
+      if (!pendingDataBudgetPerSession.tryReserve(bytes)) return false;
+      if (!pendingDataBudgetPerIsolate.tryReserve(bytes)) {
+        pendingDataBudgetPerSession.release(bytes);
+        return false;
+      }
+      return true;
+    };
+
+    const releasePendingData = (bytes: number): void => {
+      pendingDataBudgetPerSession.release(bytes);
+      pendingDataBudgetPerIsolate.release(bytes);
+    };
+
+    const discardPendingData = (pending: PendingConnection): void => {
+      pending.queuedData.length = 0;
+      releasePendingData(pending.queuedDataBytes);
+      pending.queuedDataBytes = 0;
+    };
+
+    const clearPendingSetupDeadline = (pending: PendingConnection): void => {
+      if (pending.setupTimer !== undefined) {
+        clearTimeout(pending.setupTimer);
+        pending.setupTimer = undefined;
+      }
+      const resolve = pending.resolveSetupDeadline;
+      pending.resolveSetupDeadline = undefined;
+      resolve?.();
+    };
 
     server.send(makeContinuePacket(0, BUFFER_SIZE));
 
@@ -730,7 +781,8 @@ export default {
           closeReasonLabel: describeCloseReason(reason),
           closeSource,
           durationMs: closedAt - entry.startedAt,
-          outboundConnectMs: entry.connectedAt - entry.startedAt,
+          queueWaitMs: entry.connectStartedAt - entry.startedAt,
+          outboundConnectMs: entry.connectedAt - entry.connectStartedAt,
           clientToDestinationBytes: entry.clientToDestinationBytes,
           destinationToClientBytes: entry.destinationToClientBytes,
           firstClientPayloadMs: entry.firstClientDataAt === undefined
@@ -747,108 +799,18 @@ export default {
       if (notifyClient) sendClose(streamId, reason);
     };
 
-    server.addEventListener("message", async (event: MessageEvent) => {
-      if (!(event.data instanceof ArrayBuffer)) return;
-      const bytes = new Uint8Array(event.data);
-      if (bytes.byteLength < 5) return;
+    async function startConnection(
+      streamId: number,
+      pendingConnection: PendingConnection
+    ): Promise<void> {
+      const streamContext: DiagnosticContext = { ...sessionContext, streamId };
+      const hostname = pendingConnection.hostname;
+      const port = pendingConnection.port;
+      const connectionController = pendingConnection.controller;
+      let socket: Socket | undefined;
+      let entry: StreamEntry | undefined;
 
-      const view = new DataView(event.data);
-      const packetType = view.getUint8(0);
-      const streamId = view.getUint32(1, true);
-
-      if (packetType === PKT_INFO) {
-        try {
-          server.send(makeContinuePacket(0, BUFFER_SIZE));
-        } catch {}
-        return;
-      }
-
-      if (packetType === PKT_CONNECT) {
-        const streamContext: DiagnosticContext = { ...sessionContext, streamId };
-        if (
-          bytes.byteLength < 8 ||
-          streams.has(streamId) ||
-          pendingConnections.has(streamId)
-        ) {
-          logEvent("warn", streamContext, "wisp_connect_rejected",
-            "[WispCloud] Rejected a malformed or duplicate stream request.", {
-              reason: bytes.byteLength < 8 ? "short_connect_packet"
-                : streams.has(streamId) ? "stream_id_already_active" : "stream_id_already_pending",
-              packetBytes: bytes.byteLength
-            });
-          sendClose(streamId, CLOSE_REASON.INVALID_INFO);
-          return;
-        }
-
-        const streamType = view.getUint8(5);
-        const port = view.getUint16(6, true);
-        const hostname = decoder.decode(bytes.subarray(8));
-
-        logEvent("info", streamContext, "wisp_connect_requested",
-          "[WispCloud] Client requested an outbound stream.", {
-            destinationHost: hostname,
-            destinationPort: port,
-            streamType,
-            activeStreams: streams.size,
-            pendingConnections: pendingConnections.size
-          });
-
-        // Reject UDP and all unsupported stream types immediately.
-        if (streamType !== STREAM_TCP || !hostname || !port) {
-          logEvent("warn", streamContext, "wisp_connect_rejected",
-            "[WispCloud] Rejected an invalid or unsupported stream request.", {
-              reason: streamType !== STREAM_TCP ? "unsupported_stream_type" : "invalid_destination",
-              streamType,
-              destinationHost: hostname,
-              destinationPort: port
-            });
-          sendClose(streamId, CLOSE_REASON.INVALID_INFO);
-          return;
-        }
-
-        // Count each stream once. During connection setup, a stream can be in
-        // both maps while its buffered DATA is being flushed.
-        const pendingOnlyConnections = Array.from(pendingConnections.keys())
-          .filter(id => !streams.has(id)).length;
-        const activeStreamCount = streams.size + pendingOnlyConnections;
-
-        // Bound both pending handshakes and established streams per client.
-        if (
-          connectingSockets >= MAX_CONNECTING_SOCKETS ||
-          activeStreamCount >= MAX_ACTIVE_STREAMS_PER_CLIENT
-        ) {
-          logEvent("warn", streamContext, "wisp_connect_rejected",
-            "[WispCloud] Rejected a stream because a client connection limit was reached.", {
-              reason: connectingSockets >= MAX_CONNECTING_SOCKETS
-                ? "max_connecting_sockets" : "max_active_streams",
-              connectingSockets,
-              activeStreams: streams.size,
-              pendingOnlyConnections,
-              activeStreamCount,
-              pendingConnections: pendingConnections.size,
-              maxConnectingSockets: MAX_CONNECTING_SOCKETS,
-              maxActiveStreamsPerClient: MAX_ACTIVE_STREAMS_PER_CLIENT
-            });
-          sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
-          return;
-        }
-
-        const connectionController = new AbortController();
-        const pendingConnection: PendingConnection = {
-          controller: connectionController,
-          hostname,
-          port,
-          queuedData: [],
-          queuedDataBytes: 0,
-          firstQueuedDataLogged: false,
-          startedAt: Date.now()
-        };
-        pendingConnections.set(streamId, pendingConnection);
-        connectingSockets++;
-        let socket: Socket | undefined;
-        let entry: StreamEntry | undefined;
-
-        try {
+      try {
           // Direct TCP is attempted first; SOCKS5 is used if direct TCP fails.
           const outbound = await createOutboundSocket(
             hostname,
@@ -857,8 +819,9 @@ export default {
             streamContext,
             connectionController.signal
           );
-          // Keep the slot until the initial DATA queue is flushed. This bounds
-          // the number of per-stream pre-connect buffers retained by a session.
+          // Keep the setup slot until initial DATA is flushed so handoff only
+          // occurs after the stream is usable. Separate per-session and isolate
+          // byte budgets bound queued and in-flight payload memory.
           socket = outbound.socket;
           throwIfAborted(connectionController.signal);
 
@@ -871,6 +834,7 @@ export default {
             port,
             route: outbound.route,
             startedAt: pendingConnection.startedAt,
+            connectStartedAt: pendingConnection.connectStartedAt ?? pendingConnection.startedAt,
             connectedAt: Date.now(),
             clientToDestinationBytes: 0,
             destinationToClientBytes: 0,
@@ -898,7 +862,20 @@ export default {
           while (pendingConnection.queuedData.length > 0) {
             const payload = pendingConnection.queuedData.shift()!;
             pendingConnection.queuedDataBytes -= payload.byteLength;
-            await writer.write(payload);
+            pendingConnection.inFlightDataBytes += payload.byteLength;
+            try {
+              // Keep in-flight bytes reserved until the socket write settles.
+              // Cancellation may discard the remaining queue, but must not
+              // free accounting for a chunk still retained by a pending write.
+              await writer.write(payload);
+            } finally {
+              pendingConnection.inFlightDataBytes -= payload.byteLength;
+              releasePendingData(payload.byteLength);
+            }
+            if (
+              pendingConnections.get(streamId) !== pendingConnection ||
+              connectionController.signal.aborted
+            ) return;
             entry.clientToDestinationBytes += payload.byteLength;
             flushedPackets++;
 
@@ -929,7 +906,8 @@ export default {
               destinationHost: hostname,
               destinationPort: port,
               route: outbound.route,
-              outboundConnectMs: entry.connectedAt - entry.startedAt,
+              queueWaitMs: entry.connectStartedAt - entry.startedAt,
+              outboundConnectMs: entry.connectedAt - entry.connectStartedAt,
               initialDataFlushMs: Date.now() - entry.connectedAt,
               bufferedClientPacketsFlushed: flushedPackets
             });
@@ -1019,7 +997,212 @@ export default {
           if (pendingConnections.get(streamId) === pendingConnection) {
             pendingConnections.delete(streamId);
           }
-          connectingSockets--;
+          discardPendingData(pendingConnection);
+        }
+    }
+
+    function handleQueuedConnectionTimeout(streamId: number): void {
+      const pending = pendingConnections.get(streamId);
+      if (!pending || pending.state !== "queued") return;
+
+      pendingConnections.delete(streamId);
+      discardPendingData(pending);
+      pending.controller.abort(new Error("Outbound connection queue timed out."));
+
+      logEvent("warn", { ...sessionContext, streamId }, "wisp_connect_queue_timeout",
+        "[WispCloud] Outbound connection expired while waiting for a setup slot.", {
+          destinationHost: pending.hostname,
+          destinationPort: pending.port,
+          queueTimeoutMs: CONNECT_QUEUE_TIMEOUT_MS
+        });
+      sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
+    }
+
+    const connectionQueue = new BoundedConnectionQueue<number>({
+      maxRunning: MAX_CONNECTING_SOCKETS,
+      maxQueued: MAX_QUEUED_CONNECTIONS,
+      timeoutMs: CONNECT_QUEUE_TIMEOUT_MS,
+      start: streamId => {
+        const pending = pendingConnections.get(streamId);
+        if (!pending || pending.state !== "queued") return;
+        pending.state = "connecting";
+        pending.connectStartedAt = Date.now();
+
+        const setupDeadline = new Promise<void>(resolve => {
+          pending.resolveSetupDeadline = resolve;
+        });
+        const setupTimer = setTimeout(() => {
+          pending.setupTimer = undefined;
+          if (pendingConnections.get(streamId) === pending) {
+            const entry = streams.get(streamId);
+            pendingConnections.delete(streamId);
+            pending.controller.abort(new Error("Outbound connection setup timed out."));
+            discardPendingData(pending);
+
+            if (entry && !entry.closed) {
+              closeStream(streamId, CLOSE_REASON.TRANSFER_TIMEOUT, true, "connection_setup_timeout");
+            } else {
+              sendClose(streamId, CLOSE_REASON.TRANSFER_TIMEOUT);
+            }
+
+            logEvent("warn", { ...sessionContext, streamId }, "wisp_connect_setup_timeout",
+              "[WispCloud] Outbound setup or initial DATA flush exceeded its deadline.", {
+                destinationHost: pending.hostname,
+                destinationPort: pending.port,
+                setupTimeoutMs: CONNECTION_SETUP_TIMEOUT_MS
+              });
+          }
+          // Release the queue slot even if a runtime write promise never settles.
+          const resolve = pending.resolveSetupDeadline;
+          pending.resolveSetupDeadline = undefined;
+          resolve?.();
+        }, CONNECTION_SETUP_TIMEOUT_MS);
+        pending.setupTimer = setupTimer;
+
+        return Promise.race([
+          startConnection(streamId, pending),
+          setupDeadline
+        ]).finally(() => {
+          if (pending.setupTimer === setupTimer) {
+            clearTimeout(setupTimer);
+            pending.setupTimer = undefined;
+          }
+          pending.resolveSetupDeadline = undefined;
+        });
+      },
+      onTimeout: handleQueuedConnectionTimeout,
+      onStartError: (streamId, error) => {
+        const pending = pendingConnections.get(streamId);
+        if (!pending) return;
+        pendingConnections.delete(streamId);
+        clearPendingSetupDeadline(pending);
+        discardPendingData(pending);
+        pending.controller.abort(error);
+        logEvent("error", { ...sessionContext, streamId }, "wisp_connect_start_failed",
+          "[WispCloud] Connection queue could not start an outbound connection.", {
+            destinationHost: pending.hostname,
+            destinationPort: pending.port,
+            error: describeConnectionError(error)
+          });
+        sendClose(streamId, CLOSE_REASON.NETWORK_ERROR);
+      }
+    });
+
+    server.addEventListener("message", async (event: MessageEvent) => {
+      if (!(event.data instanceof ArrayBuffer)) return;
+      const bytes = new Uint8Array(event.data);
+      if (bytes.byteLength < 5) return;
+
+      const view = new DataView(event.data);
+      const packetType = view.getUint8(0);
+      const streamId = view.getUint32(1, true);
+
+      if (packetType === PKT_INFO) {
+        try {
+          server.send(makeContinuePacket(0, BUFFER_SIZE));
+        } catch {}
+        return;
+      }
+
+      if (packetType === PKT_CONNECT) {
+        const streamContext: DiagnosticContext = { ...sessionContext, streamId };
+        if (
+          bytes.byteLength < 8 ||
+          streams.has(streamId) ||
+          pendingConnections.has(streamId)
+        ) {
+          logEvent("warn", streamContext, "wisp_connect_rejected",
+            "[WispCloud] Rejected a malformed or duplicate stream request.", {
+              reason: bytes.byteLength < 8 ? "short_connect_packet"
+                : streams.has(streamId) ? "stream_id_already_active" : "stream_id_already_pending",
+              packetBytes: bytes.byteLength
+            });
+          sendClose(streamId, CLOSE_REASON.INVALID_INFO);
+          return;
+        }
+
+        const streamType = view.getUint8(5);
+        const port = view.getUint16(6, true);
+        const hostname = decoder.decode(bytes.subarray(8));
+
+        logEvent("info", streamContext, "wisp_connect_requested",
+          "[WispCloud] Client requested an outbound stream.", {
+            destinationHost: hostname,
+            destinationPort: port,
+            streamType,
+            activeStreams: streams.size,
+            pendingConnections: pendingConnections.size
+          });
+
+        // Reject UDP and all unsupported stream types immediately.
+        if (streamType !== STREAM_TCP || !hostname || !port) {
+          logEvent("warn", streamContext, "wisp_connect_rejected",
+            "[WispCloud] Rejected an invalid or unsupported stream request.", {
+              reason: streamType !== STREAM_TCP ? "unsupported_stream_type" : "invalid_destination",
+              streamType,
+              destinationHost: hostname,
+              destinationPort: port
+            });
+          sendClose(streamId, CLOSE_REASON.INVALID_INFO);
+          return;
+        }
+
+        // Count the union of active and pending IDs: queued/connecting streams
+        // not yet in streams plus active streams. Transitional IDs in both maps
+        // are counted once, so the per-client limit is never double-counted.
+        const activeStreamCount = countUniqueStreamIds(
+          streams.keys(),
+          pendingConnections.keys()
+        );
+
+        if (activeStreamCount >= MAX_ACTIVE_STREAMS_PER_CLIENT) {
+          logEvent("warn", streamContext, "wisp_connect_rejected",
+            "[WispCloud] Rejected a stream because the per-client stream limit was reached.", {
+              reason: "max_active_streams",
+              activeStreamCount,
+              maxActiveStreamsPerClient: MAX_ACTIVE_STREAMS_PER_CLIENT
+            });
+          sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
+          return;
+        }
+
+        const pendingConnection: PendingConnection = {
+          controller: new AbortController(),
+          hostname,
+          port,
+          queuedData: [],
+          queuedDataBytes: 0,
+          inFlightDataBytes: 0,
+          firstQueuedDataLogged: false,
+          startedAt: Date.now(),
+          state: "queued"
+        };
+        pendingConnections.set(streamId, pendingConnection);
+
+        if (!connectionQueue.enqueue(streamId)) {
+          pendingConnections.delete(streamId);
+          discardPendingData(pendingConnection);
+          pendingConnection.controller.abort(new Error("Outbound connection queue is full."));
+          logEvent("warn", streamContext, "wisp_connect_rejected",
+            "[WispCloud] Rejected a stream because the outbound connection queue is full.", {
+              reason: "connection_queue_full",
+              queuedConnections: connectionQueue.queuedCount,
+              maxQueuedConnections: MAX_QUEUED_CONNECTIONS,
+              connectingSockets: connectionQueue.runningCount
+            });
+          sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
+          return;
+        }
+
+        if (pendingConnection.state === "queued") {
+          logEvent("info", streamContext, "wisp_connect_queued",
+            "[WispCloud] Outbound connection queued behind active setup attempts.", {
+              queuedConnections: connectionQueue.queuedCount,
+              connectingSockets: connectionQueue.runningCount,
+              maxConnectingSockets: MAX_CONNECTING_SOCKETS,
+              maxQueuedConnections: MAX_QUEUED_CONNECTIONS,
+              queueTimeoutMs: CONNECT_QUEUE_TIMEOUT_MS
+            });
         }
         return;
       }
@@ -1033,7 +1216,8 @@ export default {
         if (pending) {
           if (
             pending.queuedData.length >= BUFFER_SIZE ||
-            pending.queuedDataBytes + payload.byteLength > MAX_PENDING_DATA_BYTES
+            pending.queuedDataBytes + pending.inFlightDataBytes + payload.byteLength > MAX_PENDING_DATA_BYTES ||
+            !reservePendingData(payload.byteLength)
           ) {
             logEvent("error", { ...sessionContext, streamId }, "wisp_pending_data_limit_exceeded",
               "[WispCloud] Pending DATA buffer limit exceeded while connecting.", {
@@ -1041,11 +1225,18 @@ export default {
                 destinationPort: pending.port,
                 queuedPackets: pending.queuedData.length,
                 queuedBytes: pending.queuedDataBytes,
+                inFlightBytes: pending.inFlightDataBytes,
                 incomingBytes: payload.byteLength,
                 maxQueuedPackets: BUFFER_SIZE,
-                maxQueuedBytes: MAX_PENDING_DATA_BYTES
+                maxQueuedBytesPerStream: MAX_PENDING_DATA_BYTES,
+                queuedBytesAcrossSession: pendingDataBudgetPerSession.used,
+                maxQueuedBytesPerSession: MAX_PENDING_DATA_BYTES_PER_SESSION,
+                queuedBytesAcrossIsolate: pendingDataBudgetPerIsolate.used,
+                maxQueuedBytesPerIsolate: MAX_PENDING_DATA_BYTES_PER_ISOLATE
               });
+            if (pending.state === "queued") connectionQueue.cancel(streamId);
             pendingConnections.delete(streamId);
+            discardPendingData(pending);
             pending.controller.abort(new Error("Pending Wisp DATA buffer limit exceeded."));
             const activeEntry = streams.get(streamId);
             if (activeEntry && !activeEntry.closed) {
@@ -1112,9 +1303,15 @@ export default {
         // Cancel a connection still resolving/connecting/negotiating SOCKS5.
         const pending = pendingConnections.get(streamId);
         if (pending) {
+          const wasQueued = pending.state === "queued" && connectionQueue.cancel(streamId);
           logEvent("info", { ...sessionContext, streamId }, "wisp_pending_connect_cancelled",
-            "[WispCloud] Client cancelled a connection before setup completed.");
+            "[WispCloud] Client cancelled a connection before setup completed.", {
+              wasQueued,
+              bufferedPacketsDiscarded: pending.queuedData.length,
+              bufferedBytesDiscarded: pending.queuedDataBytes
+            });
           pendingConnections.delete(streamId);
+          discardPendingData(pending);
           pending.controller.abort();
         }
         // The peer already sent CLOSE; clean up without echoing another CLOSE.
@@ -1132,7 +1329,9 @@ export default {
         "[WispCloud] WebSocket session reported an error.", {
           eventType: event.type,
           activeStreams: streams.size,
-          pendingConnections: pendingConnections.size
+          pendingConnections: pendingConnections.size,
+          connectingSockets: connectionQueue.runningCount,
+          queuedConnections: connectionQueue.queuedCount
         });
     });
 
@@ -1145,8 +1344,10 @@ export default {
           activeStreams: streams.size,
           pendingConnections: pendingConnections.size
         });
+      connectionQueue.close();
       for (const [streamId, pending] of Array.from(pendingConnections.entries())) {
         pendingConnections.delete(streamId);
+        discardPendingData(pending);
         logEvent("info", { ...sessionContext, streamId }, "wisp_pending_connect_cancelled",
           "[WispCloud] Pending connection cancelled because the WebSocket session closed.", {
             reason: "websocket_closed"

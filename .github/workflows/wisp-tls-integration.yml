@@ -1,8 +1,8 @@
-name: Wisp TLS integration
+name: Wisp connection and TLS regressions
 
 on:
   push:
-    branches: [main]
+    branches: [main, fix]
     paths:
       - "src/**"
       - "tests/**"
@@ -14,13 +14,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: wisp-tls-integration-main
+  group: wisp-regressions-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  tls-through-wisp:
+  wisp-regressions:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -33,8 +33,21 @@ jobs:
       - name: Install WebSocket test dependency
         run: npm --prefix tests install --no-package-lock
 
-      - name: Test HTTPS through WispCloud SOCKS5 tunnel
+      - name: Test bounded connection queue
+        run: node --test tests/connection-queue.test.mjs
+
+      - name: Check Wisp TLS regression test syntax
+        run: node --check tests/wisp-tls-smoke.mjs
+
+      - name: Bundle Worker without deploying
+        run: npx --yes wrangler deploy --dry-run
+
+      # Fix-branch live tests target an explicitly configured preview Worker.
+      # Main-branch live tests target production (or WISP_LIVE_URL) and wait
+      # for the exact source build ID before opening a Wisp session.
+      - name: Test TLS and multi-domain burst through Wisp
+        if: ${{ github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/fix' && vars.WISP_FIX_PREVIEW_URL != '') }}
         env:
-          WISP_URL: wss://wispcloud.lucas0li0825.workers.dev/
-          EXPECTED_BUILD_ID: 2026-12-20-wisp-hardening-v4
+          WISP_URL: ${{ github.ref == 'refs/heads/main' && (vars.WISP_LIVE_URL || 'wss://wispcloud.lucas0li0825.workers.dev/') || vars.WISP_FIX_PREVIEW_URL }}
+          EXPECTED_BUILD_ID: ${{ github.ref == 'refs/heads/main' && (vars.WISP_LIVE_BUILD_ID || '2026-12-20-wisp-queue-v2') || (vars.WISP_FIX_PREVIEW_BUILD_ID || '2026-12-20-wisp-queue-v2') }}
         run: node tests/wisp-tls-smoke.mjs

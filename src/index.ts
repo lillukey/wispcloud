@@ -66,6 +66,8 @@ interface PendingConnection {
   startedAt: number;
   state: "queued" | "connecting";
   connectStartedAt?: number;
+  setupTimer?: ReturnType<typeof setTimeout>;
+  resolveSetupDeadline?: () => void;
 }
 
 interface StreamEntry {
@@ -736,6 +738,16 @@ export default {
       pending.queuedDataBytes = 0;
     };
 
+    const clearPendingSetupDeadline = (pending: PendingConnection): void => {
+      if (pending.setupTimer !== undefined) {
+        clearTimeout(pending.setupTimer);
+        pending.setupTimer = undefined;
+      }
+      const resolve = pending.resolveSetupDeadline;
+      pending.resolveSetupDeadline = undefined;
+      resolve?.();
+    };
+
     server.send(makeContinuePacket(0, BUFFER_SIZE));
 
     const sendClose = (streamId: number, reason: number) => {
@@ -987,6 +999,7 @@ export default {
       if (!pending || pending.state !== "queued") return;
 
       pendingConnections.delete(streamId);
+      clearPendingSetupDeadline(pending);
       discardPendingData(pending);
       pending.controller.abort(new Error("Outbound connection queue timed out."));
 
@@ -1009,11 +1022,11 @@ export default {
         pending.state = "connecting";
         pending.connectStartedAt = Date.now();
 
-        let resolveSetupDeadline: (() => void) | undefined;
         const setupDeadline = new Promise<void>(resolve => {
-          resolveSetupDeadline = resolve;
+          pending.resolveSetupDeadline = resolve;
         });
         const setupTimer = setTimeout(() => {
+          pending.setupTimer = undefined;
           if (pendingConnections.get(streamId) === pending) {
             const entry = streams.get(streamId);
             pendingConnections.delete(streamId);
@@ -1034,19 +1047,29 @@ export default {
               });
           }
           // Release the queue slot even if a runtime write promise never settles.
-          resolveSetupDeadline?.();
+          const resolve = pending.resolveSetupDeadline;
+          pending.resolveSetupDeadline = undefined;
+          resolve?.();
         }, CONNECTION_SETUP_TIMEOUT_MS);
+        pending.setupTimer = setupTimer;
 
         return Promise.race([
           startConnection(streamId, pending),
           setupDeadline
-        ]).finally(() => clearTimeout(setupTimer));
+        ]).finally(() => {
+          if (pending.setupTimer === setupTimer) {
+            clearTimeout(setupTimer);
+            pending.setupTimer = undefined;
+          }
+          pending.resolveSetupDeadline = undefined;
+        });
       },
       onTimeout: handleQueuedConnectionTimeout,
       onStartError: (streamId, error) => {
         const pending = pendingConnections.get(streamId);
         if (!pending) return;
         pendingConnections.delete(streamId);
+        clearPendingSetupDeadline(pending);
         discardPendingData(pending);
         pending.controller.abort(error);
         logEvent("error", { ...sessionContext, streamId }, "wisp_connect_start_failed",
@@ -1204,8 +1227,8 @@ export default {
                 maxQueuedBytesPerIsolate: MAX_PENDING_DATA_BYTES_PER_ISOLATE
               });
             if (pending.state === "queued") connectionQueue.cancel(streamId);
-            if (pending.state === "queued") connectionQueue.cancel(streamId);
             pendingConnections.delete(streamId);
+            clearPendingSetupDeadline(pending);
             discardPendingData(pending);
             pending.controller.abort(new Error("Pending Wisp DATA buffer limit exceeded."));
             const activeEntry = streams.get(streamId);
@@ -1281,6 +1304,7 @@ export default {
               bufferedBytesDiscarded: pending.queuedDataBytes
             });
           pendingConnections.delete(streamId);
+          clearPendingSetupDeadline(pending);
           discardPendingData(pending);
           pending.controller.abort();
         }
@@ -1317,6 +1341,7 @@ export default {
       connectionQueue.close();
       for (const [streamId, pending] of Array.from(pendingConnections.entries())) {
         pendingConnections.delete(streamId);
+        clearPendingSetupDeadline(pending);
         discardPendingData(pending);
         logEvent("info", { ...sessionContext, streamId }, "wisp_pending_connect_cancelled",
           "[WispCloud] Pending connection cancelled because the WebSocket session closed.", {

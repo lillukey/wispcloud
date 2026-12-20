@@ -775,6 +775,22 @@ export default {
                 closeStream(streamId, 0x02);
               }
             } catch (error) {
+              // Closing a Wisp stream also closes its TCP socket. The pending
+              // reader.read() may then reject with "This socket has been closed."
+              // Treat that expected shutdown race as informational, not a failure.
+              if (entry!.closed || streams.get(streamId) !== entry) {
+                console.info({
+                  event: "destination_read_stopped_after_stream_close",
+                  message: "[WispCloud] Destination read stopped after stream was already closed.",
+                  streamId,
+                  destinationHost: entry!.hostname,
+                  destinationPort: entry!.port,
+                  route: entry!.route,
+                  error: describeConnectionError(error)
+                });
+                return;
+              }
+
               console.error({
                 event: "destination_read_or_wisp_send_error",
                 message: "[WispCloud] Error reading from destination or sending data to Wisp client.",
@@ -784,7 +800,7 @@ export default {
                 route: entry!.route,
                 error: describeConnectionError(error)
               });
-              if (!entry!.closed) closeStream(streamId, 0x04);
+              closeStream(streamId, 0x04);
             } finally {
               try { reader?.releaseLock(); } catch {}
             }

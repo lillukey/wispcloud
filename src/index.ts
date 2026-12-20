@@ -21,7 +21,7 @@ const PKT_INFO = 0x05;
 const STREAM_TCP = 0x01;
 const BUFFER_SIZE = 128;
 
-// Optional SOCKS5 upstream bindings. The fallback port defaults to 1080.
+// Required SOCKS5 upstream bindings. The port defaults to 1080.
 const DEFAULT_UPSTREAM_PORT = 1080;
 
 
@@ -280,40 +280,7 @@ async function negotiateSocks5(
   return { socket, readable };
 }
 
-// Cloudflare's published anycast ranges for proxied hostnames.
-// Source: https://www.cloudflare.com/ips/
-const CLOUDFLARE_IPV4_CIDRS = [
-  "103.21.244.0/22",
-  "103.22.200.0/22",
-  "103.31.4.0/22",
-  "104.16.0.0/13",
-  "104.24.0.0/14",
-  "108.162.192.0/18",
-  "131.0.72.0/22",
-  "141.101.64.0/18",
-  "162.158.0.0/15",
-  "172.64.0.0/13",
-  "173.245.48.0/20",
-  "188.114.96.0/20",
-  "190.93.240.0/20",
-  "197.234.240.0/22",
-  "198.41.128.0/17"
-];
-
-const CLOUDFLARE_IPV6_CIDRS = [
-  "2400:cb00::/32",
-  "2606:4700::/32",
-  "2803:f800::/32",
-  "2405:b500::/32",
-  "2405:8100::/32",
-  "2a06:98c0::/29",
-  "2c0f:f248::/32"
-];
-
-const CLOUDFLARE_DNS_RESOLVER_IPS = new Set(["1.1.1.1", "1.0.0.1"]);
-const SOCKS5_FIRST_HOSTS = new Set(["1.1.1.1", "1.0.0.1", "one.one.one.one"]);
-// Bound connection attempts. Cloudflare IP literals use SOCKS5; hostnames
-// use direct TCP first and SOCKS5 fallback.
+// All outbound destinations are routed through the configured SOCKS5 upstream.
 const OUTBOUND_CONNECT_TIMEOUT_MS = 3_500;
 function createAttemptSignal(parent?: AbortSignal): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(OUTBOUND_CONNECT_TIMEOUT_MS);
@@ -333,26 +300,6 @@ function parseIPv4(value: string): number | null {
   }
 
   return result >>> 0;
-}
-
-function ipv4MatchesCidr(address: string, cidr: string): boolean {
-  const [network, prefixText] = cidr.split("/");
-  const ipValue = parseIPv4(address);
-  const networkValue = parseIPv4(network);
-  const prefix = Number(prefixText);
-
-  if (
-    ipValue === null ||
-    networkValue === null ||
-    !Number.isInteger(prefix) ||
-    prefix < 0 ||
-    prefix > 32
-  ) {
-    return false;
-  }
-
-  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
-  return (ipValue & mask) === (networkValue & mask);
 }
 
 function parseIPv6(value: string): bigint | null {
@@ -407,51 +354,6 @@ function parseIPv6(value: string): bigint | null {
   );
 }
 
-function ipv6MatchesCidr(address: string, cidr: string): boolean {
-  const [network, prefixText] = cidr.split("/");
-  const ipValue = parseIPv6(address);
-  const networkValue = parseIPv6(network);
-  const prefix = Number(prefixText);
-
-  if (
-    ipValue === null ||
-    networkValue === null ||
-    !Number.isInteger(prefix) ||
-    prefix < 0 ||
-    prefix > 128
-  ) {
-    return false;
-  }
-
-  const mask = prefix === 0
-    ? 0n
-    : ((1n << BigInt(prefix)) - 1n) << BigInt(128 - prefix);
-
-  return (ipValue & mask) === (networkValue & mask);
-}
-
-function isCloudflareAddress(value: string): boolean {
-  const address = value.trim().replace(/^\[|\]$/g, "").toLowerCase();
-  if (CLOUDFLARE_DNS_RESOLVER_IPS.has(address)) return true;
-
-  if (parseIPv4(address) !== null) {
-    return CLOUDFLARE_IPV4_CIDRS.some(cidr => ipv4MatchesCidr(address, cidr));
-  }
-
-  if (parseIPv6(address) !== null) {
-    return CLOUDFLARE_IPV6_CIDRS.some(cidr => ipv6MatchesCidr(address, cidr));
-  }
-
-  return false;
-}
-
-function getKnownSocks5FirstDecision(hostname: string): boolean | null {
-  const normalizedHost = hostname.trim().replace(/\.$/, "").toLowerCase();
-  if (SOCKS5_FIRST_HOSTS.has(normalizedHost) || isCloudflareAddress(normalizedHost)) return true;
-  if (parseIPv4(normalizedHost) !== null || parseIPv6(normalizedHost) !== null) return false;
-  return null;
-}
-
 function redactNetworkTargets(value: string): string {
   return value.replace(
     /\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b/gi,
@@ -477,32 +379,6 @@ function describeConnectionError(error: unknown, depth = 0): Record<string, unkn
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
-  }
-}
-
-async function connectDirect(
-  hostname: string,
-  port: number,
-  signal?: AbortSignal
-): Promise<OutboundConnection> {
-  let socket: Socket | undefined;
-  const closeOnAbort = () => {
-    if (socket) void socket.close().catch(() => {});
-  };
-
-  signal?.addEventListener("abort", closeOnAbort, { once: true });
-  try {
-    throwIfAborted(signal);
-    socket = connect({ hostname, port });
-    throwIfAborted(signal);
-    await socket.opened;
-    throwIfAborted(signal);
-    return { socket, readable: socket.readable };
-  } catch (error) {
-    try { await socket?.close(); } catch {}
-    throw error;
-  } finally {
-    signal?.removeEventListener("abort", closeOnAbort);
   }
 }
 
@@ -556,55 +432,32 @@ async function connectViaSocks5(
 }
 
 /**
- * Prefer SOCKS5 for known Cloudflare destinations. For uncached hostnames,
- * race DNS classification against direct TCP so DNS cannot hold up a request.
- * If DNS identifies Cloudflare first, cancel direct TCP and use SOCKS5.
+ * Route every destination through SOCKS5. There is deliberately no direct
+ * TCP path or direct fallback: a failed SOCKS5 connection fails closed.
  */
 async function createOutboundSocket(
   hostname: string, port: number, env: Env, signal?: AbortSignal
 ): Promise<OutboundConnection> {
-  const socks5First = async (): Promise<OutboundConnection> => {
-    try {
-      return await connectViaSocks5(hostname, port, env, createAttemptSignal(signal));
-    } catch (error) {
-      if (!signal?.aborted) console.error("[WispCloud] SOCKS5-first connection failed.", {
+  try {
+    const outbound = await connectViaSocks5(
+      hostname, port, env, createAttemptSignal(signal)
+    );
+    console.info("[WispCloud] SOCKS5 connection established.", {
+      destinationPort: port,
+      upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),
+      upstreamPort: String(env.UPSTREAM_PORT ?? DEFAULT_UPSTREAM_PORT)
+    });
+    return outbound;
+  } catch (error) {
+    if (!signal?.aborted) {
+      console.error("[WispCloud] SOCKS5 connection failed; direct TCP is disabled.", {
         destinationPort: port,
         upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),
         upstreamPort: String(env.UPSTREAM_PORT ?? DEFAULT_UPSTREAM_PORT),
         error: describeConnectionError(error)
       });
-      throw error;
     }
-  };
-
-  // Direct Worker TCP connections to Cloudflare IP ranges are blocked.
-  if (getKnownSocks5FirstDecision(hostname) === true) return socks5First();
-
-  let directError: unknown;
-  try {
-    return await connectDirect(hostname, port, createAttemptSignal(signal));
-  } catch (error) {
-    directError = error;
-  }
-  if (signal?.aborted) throw directError;
-
-  console.warn("[WispCloud] Direct TCP failed; attempting SOCKS5 fallback.", {
-    destinationPort: port, error: describeConnectionError(directError)
-  });
-  try {
-    const outbound = await connectViaSocks5(hostname, port, env, createAttemptSignal(signal));
-    console.info("[WispCloud] SOCKS5 fallback connected successfully.", { destinationPort: port });
-    return outbound;
-  } catch (fallbackError) {
-    if (signal?.aborted) throw fallbackError;
-    console.error("[WispCloud] Both direct TCP and SOCKS5 failed.", {
-      destinationPort: port,
-      directError: describeConnectionError(directError),
-      socks5Error: describeConnectionError(fallbackError),
-      upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),
-      upstreamPort: String(env.UPSTREAM_PORT ?? DEFAULT_UPSTREAM_PORT)
-    });
-    throw new Error("Direct TCP and SOCKS5 connections both failed.", { cause: fallbackError });
+    throw error;
   }
 }
 // Cloudflare limits simultaneous outbound connections that are still
@@ -748,8 +601,7 @@ export default {
         let entry: StreamEntry | undefined;
 
         try {
-          // Cloudflare destinations are routed through SOCKS5 first;
-          // all other destinations retain direct-first with SOCKS5 fallback.
+          // Every destination is routed exclusively through SOCKS5.
           const outbound = await createOutboundSocket(
             hostname,
             port,

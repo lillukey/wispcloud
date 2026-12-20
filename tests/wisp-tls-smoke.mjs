@@ -22,9 +22,12 @@ function withTimeout(promise, milliseconds, label) {
 async function waitForDeployment() {
   const healthUrl = WISP_URL.replace(/^wss:/, "https:").replace(/^ws:/, "http:");
   let lastError;
-  for (let attempt = 1; attempt <= 30; attempt++) {
+  for (let attempt = 1; attempt <= 150; attempt++) {
     try {
-      const response = await fetch(new URL("healthz", healthUrl), { cache: "no-store" });
+      const response = await fetch(new URL("healthz", healthUrl), {
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000)
+      });
       const health = await response.json();
       if (response.ok && health.ok && health.buildId === EXPECTED_BUILD_ID) {
         console.log("Worker deployment confirmed: " + health.buildId);

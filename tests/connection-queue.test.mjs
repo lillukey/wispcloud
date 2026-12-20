@@ -190,7 +190,9 @@ test("enforces per-session byte budgets and releases reservations", () => {
   assert.equal(session.used, 0);
   assert.equal(isolate.used, 0);
   assert.equal(session.tryReserve(8 * 1024 * 1024), true);
-  session.release(8 * 1024 * 1024 + 1);
+  assert.throws(() => session.release(8 * 1024 * 1024 + 1), RangeError);
+  assert.equal(session.used, 8 * 1024 * 1024);
+  session.release(8 * 1024 * 1024);
   assert.equal(session.used, 0);
 });
 

@@ -4,7 +4,7 @@ import { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 
 const WISP_URL = process.env.WISP_URL ?? "wss://wispcloud.lucas0li0825.workers.dev/";
-const EXPECTED_BUILD_ID = process.env.EXPECTED_BUILD_ID ?? "2026-12-20-wisp-hardening-v2";
+const EXPECTED_BUILD_ID = process.env.EXPECTED_BUILD_ID ?? "2026-12-20-wisp-hardening-v3";
 const ORIGIN = "https://lillukey.github.io";
 
 function withTimeout(promise, milliseconds, label) {
@@ -196,8 +196,9 @@ class WispTunnelStream extends Duplex {
     this.peerClosed = true;
     this.session.streams.delete(this.streamId);
     if (reason === 0x02) {
+      // End the readable side without discarding response bytes already buffered.
       this.push(null);
-      this.destroy();
+      this.end();
     } else {
       this.destroy(new Error("Wisp stream closed by server (reason 0x" + reason.toString(16) + ")."));
     }

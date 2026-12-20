@@ -14,3 +14,5 @@ export declare class BoundedConnectionQueue<T> {
   cancel(value: T): boolean;
   close(): void;
 }
+
+export declare function countUniqueStreamIds<T>(activeIds: Iterable<T>, pendingIds: Iterable<T>): number;

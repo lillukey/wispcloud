@@ -1,4 +1,5 @@
 import { connect } from "cloudflare:sockets";
+import { BoundedConnectionQueue } from "./connection-queue.mjs";
 
 interface OutboundConnection {
   socket: Socket;
@@ -63,6 +64,8 @@ interface PendingConnection {
   queuedDataBytes: number;
   firstQueuedDataLogged: boolean;
   startedAt: number;
+  state: "queued" | "connecting";
+  connectStartedAt?: number;
 }
 
 interface StreamEntry {
@@ -73,6 +76,7 @@ interface StreamEntry {
   port: number;
   route: "direct" | "socks5";
   startedAt: number;
+  connectStartedAt: number;
   connectedAt: number;
   clientToDestinationBytes: number;
   destinationToClientBytes: number;
@@ -89,7 +93,7 @@ const PKT_CONTINUE = 0x03;
 const PKT_CLOSE = 0x04;
 const PKT_INFO = 0x05;
 
-const BUILD_ID = "2026-12-20-wisp-hardening-v4";
+const BUILD_ID = "2026-12-20-wisp-queue-v1";
 
 const STREAM_TCP = 0x01;
 // Wisp v1 clients may send up to BUFFER_SIZE DATA packets immediately after
@@ -609,6 +613,8 @@ async function createOutboundSocket(
 // invocation. Keep this cap aligned so attempts do not pile up behind the
 // platform limit.
 const MAX_CONNECTING_SOCKETS = 6;
+const MAX_QUEUED_CONNECTIONS = 64;
+const CONNECT_QUEUE_TIMEOUT_MS = 30_000;
 const MAX_ACTIVE_STREAMS_PER_CLIENT = 128;
 
 function makeContinuePacket(streamId: number, remaining: number): Uint8Array {
@@ -696,7 +702,6 @@ export default {
     const streams = new Map<number, StreamEntry>();
     const pendingConnections = new Map<number, PendingConnection>();
     const decoder = new TextDecoder();
-    let connectingSockets = 0;
 
     server.send(makeContinuePacket(0, BUFFER_SIZE));
 
@@ -730,7 +735,8 @@ export default {
           closeReasonLabel: describeCloseReason(reason),
           closeSource,
           durationMs: closedAt - entry.startedAt,
-          outboundConnectMs: entry.connectedAt - entry.startedAt,
+          queueWaitMs: entry.connectStartedAt - entry.startedAt,
+          outboundConnectMs: entry.connectedAt - entry.connectStartedAt,
           clientToDestinationBytes: entry.clientToDestinationBytes,
           destinationToClientBytes: entry.destinationToClientBytes,
           firstClientPayloadMs: entry.firstClientDataAt === undefined
@@ -747,104 +753,11 @@ export default {
       if (notifyClient) sendClose(streamId, reason);
     };
 
-    server.addEventListener("message", async (event: MessageEvent) => {
-      if (!(event.data instanceof ArrayBuffer)) return;
-      const bytes = new Uint8Array(event.data);
-      if (bytes.byteLength < 5) return;
-
-      const view = new DataView(event.data);
-      const packetType = view.getUint8(0);
-      const streamId = view.getUint32(1, true);
-
-      if (packetType === PKT_INFO) {
-        try {
-          server.send(makeContinuePacket(0, BUFFER_SIZE));
-        } catch {}
-        return;
-      }
-
-      if (packetType === PKT_CONNECT) {
-        const streamContext: DiagnosticContext = { ...sessionContext, streamId };
-        if (
-          bytes.byteLength < 8 ||
-          streams.has(streamId) ||
-          pendingConnections.has(streamId)
-        ) {
-          logEvent("warn", streamContext, "wisp_connect_rejected",
-            "[WispCloud] Rejected a malformed or duplicate stream request.", {
-              reason: bytes.byteLength < 8 ? "short_connect_packet"
-                : streams.has(streamId) ? "stream_id_already_active" : "stream_id_already_pending",
-              packetBytes: bytes.byteLength
-            });
-          sendClose(streamId, CLOSE_REASON.INVALID_INFO);
-          return;
-        }
-
-        const streamType = view.getUint8(5);
-        const port = view.getUint16(6, true);
-        const hostname = decoder.decode(bytes.subarray(8));
-
-        logEvent("info", streamContext, "wisp_connect_requested",
-          "[WispCloud] Client requested an outbound stream.", {
-            destinationHost: hostname,
-            destinationPort: port,
-            streamType,
-            activeStreams: streams.size,
-            pendingConnections: pendingConnections.size
-          });
-
-        // Reject UDP and all unsupported stream types immediately.
-        if (streamType !== STREAM_TCP || !hostname || !port) {
-          logEvent("warn", streamContext, "wisp_connect_rejected",
-            "[WispCloud] Rejected an invalid or unsupported stream request.", {
-              reason: streamType !== STREAM_TCP ? "unsupported_stream_type" : "invalid_destination",
-              streamType,
-              destinationHost: hostname,
-              destinationPort: port
-            });
-          sendClose(streamId, CLOSE_REASON.INVALID_INFO);
-          return;
-        }
-
-        // Count each stream once. During connection setup, a stream can be in
-        // both maps while its buffered DATA is being flushed.
-        const pendingOnlyConnections = Array.from(pendingConnections.keys())
-          .filter(id => !streams.has(id)).length;
-        const activeStreamCount = streams.size + pendingOnlyConnections;
-
-        // Bound both pending handshakes and established streams per client.
-        if (
-          connectingSockets >= MAX_CONNECTING_SOCKETS ||
-          activeStreamCount >= MAX_ACTIVE_STREAMS_PER_CLIENT
-        ) {
-          logEvent("warn", streamContext, "wisp_connect_rejected",
-            "[WispCloud] Rejected a stream because a client connection limit was reached.", {
-              reason: connectingSockets >= MAX_CONNECTING_SOCKETS
-                ? "max_connecting_sockets" : "max_active_streams",
-              connectingSockets,
-              activeStreams: streams.size,
-              pendingOnlyConnections,
-              activeStreamCount,
-              pendingConnections: pendingConnections.size,
-              maxConnectingSockets: MAX_CONNECTING_SOCKETS,
-              maxActiveStreamsPerClient: MAX_ACTIVE_STREAMS_PER_CLIENT
-            });
-          sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
-          return;
-        }
-
-        const connectionController = new AbortController();
-        const pendingConnection: PendingConnection = {
-          controller: connectionController,
-          hostname,
-          port,
-          queuedData: [],
-          queuedDataBytes: 0,
-          firstQueuedDataLogged: false,
-          startedAt: Date.now()
-        };
-        pendingConnections.set(streamId, pendingConnection);
-        connectingSockets++;
+    async function startConnection(
+      streamId: number,
+      pendingConnection: PendingConnection
+    ): Promise<void> {
+      const streamContext: DiagnosticContext = { ...sessionContext, streamId };
         let socket: Socket | undefined;
         let entry: StreamEntry | undefined;
 
@@ -871,6 +784,7 @@ export default {
             port,
             route: outbound.route,
             startedAt: pendingConnection.startedAt,
+            connectStartedAt: pendingConnection.connectStartedAt ?? pendingConnection.startedAt,
             connectedAt: Date.now(),
             clientToDestinationBytes: 0,
             destinationToClientBytes: 0,
@@ -929,7 +843,8 @@ export default {
               destinationHost: hostname,
               destinationPort: port,
               route: outbound.route,
-              outboundConnectMs: entry.connectedAt - entry.startedAt,
+              queueWaitMs: entry.connectStartedAt - entry.startedAt,
+              outboundConnectMs: entry.connectedAt - entry.connectStartedAt,
               initialDataFlushMs: Date.now() - entry.connectedAt,
               bufferedClientPacketsFlushed: flushedPackets
             });
@@ -1019,12 +934,188 @@ export default {
           if (pendingConnections.get(streamId) === pendingConnection) {
             pendingConnections.delete(streamId);
           }
-          connectingSockets--;
+          pendingConnection.queuedData.length = 0;
+          pendingConnection.queuedDataBytes = 0;
+        }
+    }
+
+    function handleQueuedConnectionTimeout(streamId: number): void {
+      const pending = pendingConnections.get(streamId);
+      if (!pending || pending.state !== "queued") return;
+
+      pendingConnections.delete(streamId);
+      pending.queuedData.length = 0;
+      pending.queuedDataBytes = 0;
+      pending.controller.abort(new Error("Outbound connection queue timed out."));
+
+      logEvent("warn", { ...sessionContext, streamId }, "wisp_connect_queue_timeout",
+        "[WispCloud] Outbound connection expired while waiting for a setup slot.", {
+          destinationHost: pending.hostname,
+          destinationPort: pending.port,
+          queueTimeoutMs: CONNECT_QUEUE_TIMEOUT_MS
+        });
+      sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
+    }
+
+    const connectionQueue = new BoundedConnectionQueue<number>({
+      maxRunning: MAX_CONNECTING_SOCKETS,
+      maxQueued: MAX_QUEUED_CONNECTIONS,
+      timeoutMs: CONNECT_QUEUE_TIMEOUT_MS,
+      start: streamId => {
+        const pending = pendingConnections.get(streamId);
+        if (!pending || pending.state !== "queued") return;
+        pending.state = "connecting";
+        pending.connectStartedAt = Date.now();
+        return startConnection(streamId, pending);
+      },
+      onTimeout: handleQueuedConnectionTimeout
+    });
+
+    server.addEventListener("message", async (event: MessageEvent) => {
+      if (!(event.data instanceof ArrayBuffer)) return;
+      const bytes = new Uint8Array(event.data);
+      if (bytes.byteLength < 5) return;
+
+      const view = new DataView(event.data);
+      const packetType = view.getUint8(0);
+      const streamId = view.getUint32(1, true);
+
+      if (packetType === PKT_INFO) {
+        try {
+          server.send(makeContinuePacket(0, BUFFER_SIZE));
+        } catch {}
+        return;
+      }
+
+      if (packetType === PKT_CONNECT) {
+        const streamContext: DiagnosticContext = { ...sessionContext, streamId };
+        if (
+          bytes.byteLength < 8 ||
+          streams.has(streamId) ||
+          pendingConnections.has(streamId)
+        ) {
+          logEvent("warn", streamContext, "wisp_connect_rejected",
+            "[WispCloud] Rejected a malformed or duplicate stream request.", {
+              reason: bytes.byteLength < 8 ? "short_connect_packet"
+                : streams.has(streamId) ? "stream_id_already_active" : "stream_id_already_pending",
+              packetBytes: bytes.byteLength
+            });
+          sendClose(streamId, CLOSE_REASON.INVALID_INFO);
+          return;
+        }
+
+        const streamType = view.getUint8(5);
+        const port = view.getUint16(6, true);
+        const hostname = decoder.decode(bytes.subarray(8));
+
+        logEvent("info", streamContext, "wisp_connect_requested",
+          "[WispCloud] Client requested an outbound stream.", {
+            destinationHost: hostname,
+            destinationPort: port,
+            streamType,
+            activeStreams: streams.size,
+            pendingConnections: pendingConnections.size
+          });
+
+        // Reject UDP and all unsupported stream types immediately.
+        if (streamType !== STREAM_TCP || !hostname || !port) {
+          logEvent("warn", streamContext, "wisp_connect_rejected",
+            "[WispCloud] Rejected an invalid or unsupported stream request.", {
+              reason: streamType !== STREAM_TCP ? "unsupported_stream_type" : "invalid_destination",
+              streamType,
+              destinationHost: hostname,
+              destinationPort: port
+            });
+          sendClose(streamId, CLOSE_REASON.INVALID_INFO);
+          return;
+        }
+
+        // Count each stream once. During connection setup, a stream can be in
+        // both maps while its buffered DATA is being flushed.
+        const pendingOnlyConnections = Array.from(pendingConnections.keys())
+          .filter(id => !streams.has(id)).length;
+        const activeStreamCount = streams.size + pendingOnlyConnections;
+
+        // Bound both pending handshakes and established streams per client.
+        if (
+          connectingSockets >= MAX_CONNECTING_SOCKETS ||
+          activeStreamCount >= MAX_ACTIVE_STREAMS_PER_CLIENT
+        ) {
+          logEvent("warn", streamContext, "wisp_connect_rejected",
+            "[WispCloud] Rejected a stream because a client connection limit was reached.", {
+              reason: connectingSockets >= MAX_CONNECTING_SOCKETS
+                ? "max_connecting_sockets" : "max_active_streams",
+              connectingSockets,
+              activeStreams: streams.size,
+              pendingOnlyConnections,
+              activeStreamCount,
+              pendingConnections: pendingConnections.size,
+              maxConnectingSockets: MAX_CONNECTING_SOCKETS,
+              maxActiveStreamsPerClient: MAX_ACTIVE_STREAMS_PER_CLIENT
+            });
+          sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
+          return;
+        }
+
+        // Count the union of active and pending IDs: queued/connecting streams
+        // not yet in streams plus active streams. Transitional IDs in both maps
+        // are counted once, so the per-client limit is never double-counted.
+        const pendingOnlyConnections = Array.from(pendingConnections.keys())
+          .filter(id => !streams.has(id)).length;
+        const activeStreamCount = streams.size + pendingOnlyConnections;
+
+        if (activeStreamCount >= MAX_ACTIVE_STREAMS_PER_CLIENT) {
+          logEvent("warn", streamContext, "wisp_connect_rejected",
+            "[WispCloud] Rejected a stream because the per-client stream limit was reached.", {
+              reason: "max_active_streams",
+              activeStreamCount,
+              maxActiveStreamsPerClient: MAX_ACTIVE_STREAMS_PER_CLIENT
+            });
+          sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
+          return;
+        }
+
+        const pendingConnection: PendingConnection = {
+          controller: new AbortController(),
+          hostname,
+          port,
+          queuedData: [],
+          queuedDataBytes: 0,
+          firstQueuedDataLogged: false,
+          startedAt: Date.now(),
+          state: "queued"
+        };
+        pendingConnections.set(streamId, pendingConnection);
+
+        if (!connectionQueue.enqueue(streamId)) {
+          pendingConnections.delete(streamId);
+          pendingConnection.queuedData.length = 0;
+          pendingConnection.controller.abort(new Error("Outbound connection queue is full."));
+          logEvent("warn", streamContext, "wisp_connect_rejected",
+            "[WispCloud] Rejected a stream because the outbound connection queue is full.", {
+              reason: "connection_queue_full",
+              queuedConnections: connectionQueue.queuedCount,
+              maxQueuedConnections: MAX_QUEUED_CONNECTIONS,
+              connectingSockets: connectionQueue.runningCount
+            });
+          sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
+          return;
+        }
+
+        if (pendingConnection.state === "queued") {
+          logEvent("info", streamContext, "wisp_connect_queued",
+            "[WispCloud] Outbound connection queued behind active setup attempts.", {
+              queuedConnections: connectionQueue.queuedCount,
+              connectingSockets: connectionQueue.runningCount,
+              maxConnectingSockets: MAX_CONNECTING_SOCKETS,
+              maxQueuedConnections: MAX_QUEUED_CONNECTIONS,
+              queueTimeoutMs: CONNECT_QUEUE_TIMEOUT_MS
+            });
         }
         return;
       }
 
-      if (packetType === PKT_DATA) {
+      if (packetType === PKT_DATA) {      if (packetType === PKT_DATA) {
         const payload = bytes.subarray(5);
         const pending = pendingConnections.get(streamId);
 
@@ -1045,7 +1136,10 @@ export default {
                 maxQueuedPackets: BUFFER_SIZE,
                 maxQueuedBytes: MAX_PENDING_DATA_BYTES
               });
+            if (pending.state === "queued") connectionQueue.cancel(streamId);
             pendingConnections.delete(streamId);
+            pending.queuedData.length = 0;
+            pending.queuedDataBytes = 0;
             pending.controller.abort(new Error("Pending Wisp DATA buffer limit exceeded."));
             const activeEntry = streams.get(streamId);
             if (activeEntry && !activeEntry.closed) {
@@ -1112,9 +1206,16 @@ export default {
         // Cancel a connection still resolving/connecting/negotiating SOCKS5.
         const pending = pendingConnections.get(streamId);
         if (pending) {
+          const wasQueued = pending.state === "queued" && connectionQueue.cancel(streamId);
           logEvent("info", { ...sessionContext, streamId }, "wisp_pending_connect_cancelled",
-            "[WispCloud] Client cancelled a connection before setup completed.");
+            "[WispCloud] Client cancelled a connection before setup completed.", {
+              wasQueued,
+              bufferedPacketsDiscarded: pending.queuedData.length,
+              bufferedBytesDiscarded: pending.queuedDataBytes
+            });
           pendingConnections.delete(streamId);
+          pending.queuedData.length = 0;
+          pending.queuedDataBytes = 0;
           pending.controller.abort();
         }
         // The peer already sent CLOSE; clean up without echoing another CLOSE.
@@ -1132,7 +1233,9 @@ export default {
         "[WispCloud] WebSocket session reported an error.", {
           eventType: event.type,
           activeStreams: streams.size,
-          pendingConnections: pendingConnections.size
+          pendingConnections: pendingConnections.size,
+          connectingSockets: connectionQueue.runningCount,
+          queuedConnections: connectionQueue.queuedCount
         });
     });
 
@@ -1145,8 +1248,11 @@ export default {
           activeStreams: streams.size,
           pendingConnections: pendingConnections.size
         });
+      connectionQueue.close();
       for (const [streamId, pending] of Array.from(pendingConnections.entries())) {
         pendingConnections.delete(streamId);
+        pending.queuedData.length = 0;
+        pending.queuedDataBytes = 0;
         logEvent("info", { ...sessionContext, streamId }, "wisp_pending_connect_cancelled",
           "[WispCloud] Pending connection cancelled because the WebSocket session closed.", {
             reason: "websocket_closed"

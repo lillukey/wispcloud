@@ -421,37 +421,6 @@ function isCloudflareAddress(value: string): boolean {
   return false;
 }
 
-async function resolveDnsAddresses(
-  hostname: string,
-  recordType: 1 | 28
-): Promise<string[] | null> {
-  try {
-    const url = new URL("https://dns.google/resolve");
-    url.searchParams.set("name", hostname);
-    url.searchParams.set("type", String(recordType));
-    // Do not disclose a client subnet to the recursive resolver.
-    url.searchParams.set("edns_client_subnet", "0.0.0.0/0");
-
-    const response = await fetch(url.toString(), {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(DNS_LOOKUP_TIMEOUT_MS)
-    });
-    if (!response.ok) return null;
-
-    const result = await response.json() as DnsJsonResponse;
-    if (result.Status !== 0) return null;
-    if (!Array.isArray(result.Answer)) return [];
-
-    return result.Answer
-      .filter(answer => answer.type === recordType && typeof answer.data === "string")
-      .map(answer => answer.data!);
-  } catch {
-    // A failed lookup is unknown, not proof that the hostname is non-Cloudflare.
-    // Unknown results are not cached, allowing a later request to retry.
-    return null;
-  }
-}
-
 function getKnownSocks5FirstDecision(hostname: string): boolean | null {
   const normalizedHost = hostname.trim().replace(/\.$/, "").toLowerCase();
   if (SOCKS5_FIRST_HOSTS.has(normalizedHost) || isCloudflareAddress(normalizedHost)) return true;

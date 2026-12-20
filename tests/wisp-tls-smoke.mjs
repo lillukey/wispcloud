@@ -24,7 +24,7 @@ async function waitForDeployment() {
   let lastError;
   for (let attempt = 1; attempt <= 150; attempt++) {
     try {
-      const response = await fetch(new URL("healthz", healthUrl), {
+      const response = await fetch(new URL("/healthz", healthUrl), {
         cache: "no-store",
         signal: AbortSignal.timeout(5000)
       });
@@ -505,7 +505,9 @@ async function testHighConcurrencyBurst(session) {
   // The six setup slots are occupied, so the tail of this burst is queued.
   await delay(10);
   const cancelled = requests.slice(-cancelCount);
-  const stillWaiting = cancelled.filter(request => !request.tunnel.streamReady).length;
+  const stillWaiting = cancelled.filter(request =>
+    !request.tunnel.streamReady && !request.tunnel.peerClosed
+  ).length;
   if (stillWaiting !== cancelCount) {
     throw new Error("Expected all " + cancelCount + " tail streams to still be queued/connecting; observed " + stillWaiting);
   }

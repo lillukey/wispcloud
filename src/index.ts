@@ -615,6 +615,8 @@ async function createOutboundSocket(
 const MAX_CONNECTING_SOCKETS = 6;
 const MAX_QUEUED_CONNECTIONS = 64;
 const CONNECT_QUEUE_TIMEOUT_MS = 30_000;
+const CONNECTION_SETUP_TIMEOUT_MS = 15_000;
+const MAX_PENDING_DATA_BYTES_PER_SESSION = 8 * 1024 * 1024;
 const MAX_ACTIVE_STREAMS_PER_CLIENT = 128;
 
 function makeContinuePacket(streamId: number, remaining: number): Uint8Array {
@@ -702,6 +704,13 @@ export default {
     const streams = new Map<number, StreamEntry>();
     const pendingConnections = new Map<number, PendingConnection>();
     const decoder = new TextDecoder();
+    let pendingDataBytes = 0;
+
+    const discardPendingData = (pending: PendingConnection): void => {
+      pending.queuedData.length = 0;
+      pendingDataBytes = Math.max(0, pendingDataBytes - pending.queuedDataBytes);
+      pending.queuedDataBytes = 0;
+    };
 
     server.send(makeContinuePacket(0, BUFFER_SIZE));
 
@@ -814,8 +823,16 @@ export default {
           let flushedPackets = 0;
           while (pendingConnection.queuedData.length > 0) {
             const payload = pendingConnection.queuedData.shift()!;
-            pendingConnection.queuedDataBytes -= payload.byteLength;
+            // Keep bytes reserved while writer.write() is backpressured. A
+            // concurrent CLOSE/timeout can then release this in-flight chunk
+            // together with the remaining queue, without a counter underflow.
             await writer.write(payload);
+            if (
+              pendingConnections.get(streamId) !== pendingConnection ||
+              connectionController.signal.aborted
+            ) return;
+            pendingConnection.queuedDataBytes -= payload.byteLength;
+            pendingDataBytes = Math.max(0, pendingDataBytes - payload.byteLength);
             entry.clientToDestinationBytes += payload.byteLength;
             flushedPackets++;
 
@@ -937,8 +954,7 @@ export default {
           if (pendingConnections.get(streamId) === pendingConnection) {
             pendingConnections.delete(streamId);
           }
-          pendingConnection.queuedData.length = 0;
-          pendingConnection.queuedDataBytes = 0;
+          discardPendingData(pendingConnection);
         }
     }
 
@@ -947,8 +963,7 @@ export default {
       if (!pending || pending.state !== "queued") return;
 
       pendingConnections.delete(streamId);
-      pending.queuedData.length = 0;
-      pending.queuedDataBytes = 0;
+      discardPendingData(pending);
       pending.controller.abort(new Error("Outbound connection queue timed out."));
 
       logEvent("warn", { ...sessionContext, streamId }, "wisp_connect_queue_timeout",
@@ -969,9 +984,46 @@ export default {
         if (!pending || pending.state !== "queued") return;
         pending.state = "connecting";
         pending.connectStartedAt = Date.now();
-        return startConnection(streamId, pending);
+
+        const setupTimer = setTimeout(() => {
+          if (pendingConnections.get(streamId) !== pending) return;
+
+          const entry = streams.get(streamId);
+          pending.controller.abort(new Error("Outbound connection setup timed out."));
+          discardPendingData(pending);
+
+          if (entry && !entry.closed) {
+            closeStream(streamId, CLOSE_REASON.TRANSFER_TIMEOUT, true, "connection_setup_timeout");
+          } else {
+            pendingConnections.delete(streamId);
+            sendClose(streamId, CLOSE_REASON.TRANSFER_TIMEOUT);
+          }
+
+          logEvent("warn", { ...sessionContext, streamId }, "wisp_connect_setup_timeout",
+            "[WispCloud] Outbound setup or initial DATA flush exceeded its deadline.", {
+              destinationHost: pending.hostname,
+              destinationPort: pending.port,
+              setupTimeoutMs: CONNECTION_SETUP_TIMEOUT_MS
+            });
+        }, CONNECTION_SETUP_TIMEOUT_MS);
+
+        return startConnection(streamId, pending).finally(() => clearTimeout(setupTimer));
       },
-      onTimeout: handleQueuedConnectionTimeout
+      onTimeout: handleQueuedConnectionTimeout,
+      onStartError: (streamId, error) => {
+        const pending = pendingConnections.get(streamId);
+        if (!pending) return;
+        pendingConnections.delete(streamId);
+        discardPendingData(pending);
+        pending.controller.abort(error);
+        logEvent("error", { ...sessionContext, streamId }, "wisp_connect_start_failed",
+          "[WispCloud] Connection queue could not start an outbound connection.", {
+            destinationHost: pending.hostname,
+            destinationPort: pending.port,
+            error: describeConnectionError(error)
+          });
+        sendClose(streamId, CLOSE_REASON.NETWORK_ERROR);
+      }
     });
 
     server.addEventListener("message", async (event: MessageEvent) => {
@@ -1101,7 +1153,8 @@ export default {
         if (pending) {
           if (
             pending.queuedData.length >= BUFFER_SIZE ||
-            pending.queuedDataBytes + payload.byteLength > MAX_PENDING_DATA_BYTES
+            pending.queuedDataBytes + payload.byteLength > MAX_PENDING_DATA_BYTES ||
+            pendingDataBytes + payload.byteLength > MAX_PENDING_DATA_BYTES_PER_SESSION
           ) {
             logEvent("error", { ...sessionContext, streamId }, "wisp_pending_data_limit_exceeded",
               "[WispCloud] Pending DATA buffer limit exceeded while connecting.", {
@@ -1111,7 +1164,9 @@ export default {
                 queuedBytes: pending.queuedDataBytes,
                 incomingBytes: payload.byteLength,
                 maxQueuedPackets: BUFFER_SIZE,
-                maxQueuedBytes: MAX_PENDING_DATA_BYTES
+                maxQueuedBytesPerStream: MAX_PENDING_DATA_BYTES,
+                queuedBytesAcrossSession: pendingDataBytes,
+                maxQueuedBytesPerSession: MAX_PENDING_DATA_BYTES_PER_SESSION
               });
             if (pending.state === "queued") connectionQueue.cancel(streamId);
             pendingConnections.delete(streamId);
@@ -1129,6 +1184,7 @@ export default {
 
           pending.queuedData.push(payload.slice());
           pending.queuedDataBytes += payload.byteLength;
+          pendingDataBytes += payload.byteLength;
           if (!pending.firstQueuedDataLogged) {
             pending.firstQueuedDataLogged = true;
             logEvent("info", { ...sessionContext, streamId }, "client_payload_buffered_while_connecting",
@@ -1191,8 +1247,7 @@ export default {
               bufferedBytesDiscarded: pending.queuedDataBytes
             });
           pendingConnections.delete(streamId);
-          pending.queuedData.length = 0;
-          pending.queuedDataBytes = 0;
+          discardPendingData(pending);
           pending.controller.abort();
         }
         // The peer already sent CLOSE; clean up without echoing another CLOSE.
@@ -1228,8 +1283,7 @@ export default {
       connectionQueue.close();
       for (const [streamId, pending] of Array.from(pendingConnections.entries())) {
         pendingConnections.delete(streamId);
-        pending.queuedData.length = 0;
-        pending.queuedDataBytes = 0;
+        discardPendingData(pending);
         logEvent("info", { ...sessionContext, streamId }, "wisp_pending_connect_cancelled",
           "[WispCloud] Pending connection cancelled because the WebSocket session closed.", {
             reason: "websocket_closed"

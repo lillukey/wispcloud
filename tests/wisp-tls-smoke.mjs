@@ -4,7 +4,7 @@ import { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 
 const WISP_URL = process.env.WISP_URL ?? "wss://wispcloud.lucas0li0825.workers.dev/";
-const EXPECTED_BUILD_ID = process.env.EXPECTED_BUILD_ID ?? "2026-12-20-wisp-hardening-v3";
+const EXPECTED_BUILD_ID = process.env.EXPECTED_BUILD_ID ?? "2026-12-20-wisp-hardening-v4";
 const ORIGIN = "https://lillukey.github.io";
 
 function withTimeout(promise, milliseconds, label) {
@@ -316,7 +316,7 @@ async function testHttpsThroughWisp(session, streamId, hostname, path) {
       "; early DATA packets " + tunnel.sentBeforeStreamReady);
   } finally {
     if (tlsSocket && !tlsSocket.destroyed) tlsSocket.destroy();
-    if (!tunnel.destroyed) await waitForClose(tunnel);
+    await waitForClose(tunnel);
   }
 }
 

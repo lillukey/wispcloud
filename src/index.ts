@@ -758,7 +758,10 @@ export default {
       pendingConnection: PendingConnection
     ): Promise<void> {
       const streamContext: DiagnosticContext = { ...sessionContext, streamId };
-        let socket: Socket | undefined;
+      const hostname = pendingConnection.hostname;
+      const port = pendingConnection.port;
+      const connectionController = pendingConnection.controller;
+      let socket: Socket | undefined;
         let entry: StreamEntry | undefined;
 
         try {
@@ -1030,33 +1033,6 @@ export default {
           return;
         }
 
-        // Count each stream once. During connection setup, a stream can be in
-        // both maps while its buffered DATA is being flushed.
-        const pendingOnlyConnections = Array.from(pendingConnections.keys())
-          .filter(id => !streams.has(id)).length;
-        const activeStreamCount = streams.size + pendingOnlyConnections;
-
-        // Bound both pending handshakes and established streams per client.
-        if (
-          connectingSockets >= MAX_CONNECTING_SOCKETS ||
-          activeStreamCount >= MAX_ACTIVE_STREAMS_PER_CLIENT
-        ) {
-          logEvent("warn", streamContext, "wisp_connect_rejected",
-            "[WispCloud] Rejected a stream because a client connection limit was reached.", {
-              reason: connectingSockets >= MAX_CONNECTING_SOCKETS
-                ? "max_connecting_sockets" : "max_active_streams",
-              connectingSockets,
-              activeStreams: streams.size,
-              pendingOnlyConnections,
-              activeStreamCount,
-              pendingConnections: pendingConnections.size,
-              maxConnectingSockets: MAX_CONNECTING_SOCKETS,
-              maxActiveStreamsPerClient: MAX_ACTIVE_STREAMS_PER_CLIENT
-            });
-          sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
-          return;
-        }
-
         // Count the union of active and pending IDs: queued/connecting streams
         // not yet in streams plus active streams. Transitional IDs in both maps
         // are counted once, so the per-client limit is never double-counted.
@@ -1115,7 +1091,7 @@ export default {
         return;
       }
 
-      if (packetType === PKT_DATA) {      if (packetType === PKT_DATA) {
+      if (packetType === PKT_DATA) {
         const payload = bytes.subarray(5);
         const pending = pendingConnections.get(streamId);
 

@@ -5,7 +5,7 @@ import { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 
 const WISP_URL = process.env.WISP_URL ?? "wss://wispcloud.lucas0li0825.workers.dev/";
-const EXPECTED_BUILD_ID = process.env.EXPECTED_BUILD_ID ?? "2026-12-20-wisp-queue-v1";
+const EXPECTED_BUILD_ID = process.env.EXPECTED_BUILD_ID ?? "2026-12-20-wisp-queue-v2";
 const ORIGIN = "https://lillukey.github.io";
 const MAX_DATA_FRAME_PAYLOAD = 256;
 
@@ -500,8 +500,12 @@ async function testHighConcurrencyBurst(session) {
 
   // All CONNECT and initial TLS DATA packets are sent before cancellation.
   // The six setup slots are occupied, so the tail of this burst is queued.
-  await delay(15);
+  await delay(10);
   const cancelled = requests.slice(-cancelCount);
+  const stillWaiting = cancelled.filter(request => !request.tunnel.streamReady).length;
+  if (stillWaiting !== cancelCount) {
+    throw new Error("Expected all " + cancelCount + " tail streams to still be queued/connecting; observed " + stillWaiting);
+  }
   await Promise.all(cancelled.map(request => request.cancel()));
 
   const survivors = requests.slice(0, -cancelCount);

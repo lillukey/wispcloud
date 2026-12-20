@@ -118,3 +118,30 @@ export function countUniqueStreamIds(activeIds, pendingIds) {
   for (const id of pendingIds) unique.add(id);
   return unique.size;
 }
+
+/** A hard byte ceiling for buffered data, shared by its owner(s). */
+export class BoundedByteBudget {
+  constructor(limit) {
+    if (!Number.isSafeInteger(limit) || limit < 0) {
+      throw new TypeError("limit must be a non-negative safe integer.");
+    }
+    this.limit = limit;
+    this.used = 0;
+  }
+
+  tryReserve(bytes) {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) {
+      throw new TypeError("bytes must be a non-negative safe integer.");
+    }
+    if (bytes > this.limit - this.used) return false;
+    this.used += bytes;
+    return true;
+  }
+
+  release(bytes) {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) {
+      throw new TypeError("bytes must be a non-negative safe integer.");
+    }
+    this.used = Math.max(0, this.used - bytes);
+  }
+}

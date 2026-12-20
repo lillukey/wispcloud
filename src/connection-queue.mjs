@@ -40,7 +40,10 @@ export class BoundedConnectionQueue {
   }
 
   enqueue(value) {
-    if (this.closed || this.queue.length >= this.maxQueued) return false;
+    if (this.closed) return false;
+    if (this.running >= this.maxRunning && this.queue.length >= this.maxQueued) {
+      return false;
+    }
 
     const item = { value, timer: null };
     item.timer = setTimeout(() => this.expire(item), this.timeoutMs);

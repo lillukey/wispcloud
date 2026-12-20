@@ -6,6 +6,34 @@ interface OutboundConnection {
   route: "direct" | "socks5";
 }
 
+interface DiagnosticContext {
+  sessionId: string;
+  streamId?: number;
+  rayId?: string;
+}
+
+type LogLevel = "info" | "warn" | "error";
+
+function logEvent(
+  level: LogLevel,
+  context: DiagnosticContext,
+  event: string,
+  message: string,
+  details: Record<string, unknown> = {}
+): void {
+  console[level]({ ...details, ...context, event, message });
+}
+
+function describeCloseReason(reason: number): string {
+  switch (reason) {
+    case 0x01: return "normal_or_client_disconnect";
+    case 0x02: return "destination_eof";
+    case 0x03: return "rejected_or_capacity_limit";
+    case 0x04: return "stream_error";
+    default: return "other_or_client_defined";
+  }
+}
+
 interface StreamEntry {
   writer: WritableStreamDefaultWriter<Uint8Array>;
   socket: Socket;
@@ -18,6 +46,8 @@ interface StreamEntry {
   destinationToClientBytes: number;
   firstClientDataLogged: boolean;
   firstDestinationDataLogged: boolean;
+  firstClientDataAt?: number;
+  firstDestinationDataAt?: number;
   closed: boolean;
 }
 
@@ -112,7 +142,8 @@ async function negotiateSocks5(
   socket: Socket,
   hostname: string,
   port: number,
-  env: Env
+  env: Env,
+  diagnostic: DiagnosticContext
 ): Promise<OutboundConnection> {
   const reader = socket.readable.getReader();
   const writer = socket.writable.getWriter();
@@ -235,13 +266,12 @@ async function negotiateSocks5(
         throw new Error("SOCKS5 upstream returned an unknown address type.");
     }
 
-    console.info({
-      event: "socks5_connect_accepted",
-      message: "[WispCloud] SOCKS5 CONNECT accepted.",
-      destinationHost: hostname,
-      destinationPort: port,
-      replyCode: replyHeader[1]
-    });
+    logEvent("info", diagnostic, "socks5_connect_accepted",
+      "[WispCloud] SOCKS5 CONNECT accepted.", {
+        destinationHost: hostname,
+        destinationPort: port,
+        replyCode: replyHeader[1]
+      });
     handshakeComplete = true;
   } finally {
     // Release both stream locks before the socket is handed to Wisp piping.
@@ -428,6 +458,7 @@ async function connectViaSocks5(
   hostname: string,
   port: number,
   env: Env,
+  diagnostic: DiagnosticContext,
   signal?: AbortSignal
 ): Promise<OutboundConnection> {
   const upstreamHost = String(env.UPSTREAM_HOST ?? "").trim();
@@ -459,7 +490,7 @@ async function connectViaSocks5(
     throwIfAborted(signal);
     await upstreamSocket.opened;
     throwIfAborted(signal);
-    const outbound = await negotiateSocks5(upstreamSocket, hostname, port, env);
+    const outbound = await negotiateSocks5(upstreamSocket, hostname, port, env, diagnostic);
     throwIfAborted(signal);
     return outbound;
   } catch (error) {
@@ -478,7 +509,11 @@ async function connectViaSocks5(
  * SOCKS5 upstream. No DNS classification or destination-IP lookup is used.
  */
 async function createOutboundSocket(
-  hostname: string, port: number, env: Env, signal?: AbortSignal
+  hostname: string,
+  port: number,
+  env: Env,
+  diagnostic: DiagnosticContext,
+  signal?: AbortSignal
 ): Promise<OutboundConnection> {
   let directError: unknown;
 
@@ -486,12 +521,11 @@ async function createOutboundSocket(
     const outbound = await connectDirect(
       hostname, port, createAttemptSignal(signal)
     );
-    console.info({
-      event: "direct_tcp_connected",
-      message: "[WispCloud] Direct TCP connection established.",
-      destinationHost: hostname,
-      destinationPort: port
-    });
+    logEvent("info", diagnostic, "direct_tcp_connected",
+      "[WispCloud] Direct TCP connection established.", {
+        destinationHost: hostname,
+        destinationPort: port
+      });
     return outbound;
   } catch (error) {
     directError = error;
@@ -499,39 +533,36 @@ async function createOutboundSocket(
 
   if (signal?.aborted) throw directError;
 
-  console.warn({
-    event: "direct_tcp_failed_socks5_fallback_started",
-    message: "[WispCloud] Direct TCP failed; attempting SOCKS5 fallback.",
-    destinationHost: hostname,
-    destinationPort: port,
-    error: describeConnectionError(directError)
-  });
+  logEvent("warn", diagnostic, "direct_tcp_failed_socks5_fallback_started",
+    "[WispCloud] Direct TCP failed; attempting SOCKS5 fallback.", {
+      destinationHost: hostname,
+      destinationPort: port,
+      error: describeConnectionError(directError)
+    });
 
   try {
     const outbound = await connectViaSocks5(
-      hostname, port, env, createAttemptSignal(signal)
+      hostname, port, env, diagnostic, createAttemptSignal(signal)
     );
-    console.info({
-      event: "socks5_fallback_connected",
-      message: "[WispCloud] SOCKS5 fallback connected successfully.",
-      destinationHost: hostname,
-      destinationPort: port,
-      upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),
-      upstreamPort: String(env.UPSTREAM_PORT ?? DEFAULT_UPSTREAM_PORT)
-    });
+    logEvent("info", diagnostic, "socks5_fallback_connected",
+      "[WispCloud] SOCKS5 fallback connected successfully.", {
+        destinationHost: hostname,
+        destinationPort: port,
+        upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),
+        upstreamPort: String(env.UPSTREAM_PORT ?? DEFAULT_UPSTREAM_PORT)
+      });
     return outbound;
   } catch (fallbackError) {
     if (signal?.aborted) throw fallbackError;
-    console.error({
-      event: "direct_and_socks5_failed",
-      message: "[WispCloud] Both direct TCP and SOCKS5 failed.",
-      destinationHost: hostname,
-      destinationPort: port,
-      directError: describeConnectionError(directError),
-      socks5Error: describeConnectionError(fallbackError),
-      upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),
-      upstreamPort: String(env.UPSTREAM_PORT ?? DEFAULT_UPSTREAM_PORT)
-    });
+    logEvent("error", diagnostic, "direct_and_socks5_failed",
+      "[WispCloud] Both direct TCP and SOCKS5 failed.", {
+        destinationHost: hostname,
+        destinationPort: port,
+        directError: describeConnectionError(directError),
+        socks5Error: describeConnectionError(fallbackError),
+        upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),
+        upstreamPort: String(env.UPSTREAM_PORT ?? DEFAULT_UPSTREAM_PORT)
+      });
     throw new Error("Direct TCP and SOCKS5 connections both failed.", {
       cause: fallbackError
     });
@@ -575,13 +606,27 @@ export default {
     request: Request,
     env: Env
   ): Promise<Response> {
+    const sessionId = crypto.randomUUID();
+    const sessionContext: DiagnosticContext = {
+      sessionId,
+      rayId: request.headers.get("cf-ray") ?? undefined
+    };
+
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      logEvent("warn", sessionContext, "websocket_upgrade_rejected",
+        "[WispCloud] Request did not include a WebSocket upgrade.", {
+          method: request.method
+        });
       return new Response("Wisp Worker Backup Ready", { status: 200 });
     }
 
     // Browsers always send Origin for WebSocket handshakes. Reject unknown
     // origins to reduce cross-site WebSocket hijacking and drive-by use.
     if (!isAllowedOrigin(request, env)) {
+      logEvent("warn", sessionContext, "websocket_origin_rejected",
+        "[WispCloud] WebSocket origin was not allowed.", {
+          origin: request.headers.get("Origin")
+        });
       return new Response("WebSocket origin is not allowed.", { status: 403 });
     }
 
@@ -592,6 +637,13 @@ export default {
     // Set this before accept() so every Wisp packet reaches the parser.
     server.binaryType = "arraybuffer";
     server.accept();
+
+    logEvent("info", sessionContext, "wisp_session_opened",
+      "[WispCloud] Wisp WebSocket session opened.", {
+        origin: request.headers.get("Origin"),
+        maxConnectingSockets: MAX_CONNECTING_SOCKETS,
+        maxActiveStreamsPerClient: MAX_ACTIVE_STREAMS_PER_CLIENT
+      });
 
     const streams = new Map<number, StreamEntry>();
     const pendingConnections = new Map<number, AbortController>();
@@ -611,7 +663,8 @@ export default {
     const closeStream = (
       streamId: number,
       reason = 0x01,
-      notifyClient = true
+      notifyClient = true,
+      closeSource = "local"
     ) => {
       const entry = streams.get(streamId);
       if (!entry || entry.closed) return;
@@ -619,19 +672,24 @@ export default {
       entry.closed = true;
       streams.delete(streamId);
 
-      console.info({
-        event: "wisp_stream_closed",
-        message: "[WispCloud] Stream closed.",
-        streamId,
-        destinationHost: entry.hostname,
-        destinationPort: entry.port,
-        route: entry.route,
-        closeReason: reason,
-        durationMs: Date.now() - entry.startedAt,
-        clientToDestinationBytes: entry.clientToDestinationBytes,
-        destinationToClientBytes: entry.destinationToClientBytes,
-        notifyClient
-      });
+      const closedAt = Date.now();
+      logEvent("info", { ...sessionContext, streamId }, "wisp_stream_closed",
+        "[WispCloud] Stream closed.", {
+          destinationHost: entry.hostname,
+          destinationPort: entry.port,
+          route: entry.route,
+          closeReason: reason,
+          closeReasonLabel: describeCloseReason(reason),
+          closeSource,
+          durationMs: closedAt - entry.startedAt,
+          clientToDestinationBytes: entry.clientToDestinationBytes,
+          destinationToClientBytes: entry.destinationToClientBytes,
+          firstClientPayloadMs: entry.firstClientDataAt === undefined
+            ? null : entry.firstClientDataAt - entry.startedAt,
+          firstDestinationResponseMs: entry.firstDestinationDataAt === undefined
+            ? null : entry.firstDestinationDataAt - entry.startedAt,
+          notifyClient
+        });
 
       // Force-close both directions without waiting for a graceful flush.
       try { void entry.writer.abort().catch(() => {}); } catch {}
@@ -669,9 +727,26 @@ export default {
         const streamType = view.getUint8(5);
         const port = view.getUint16(6, true);
         const hostname = decoder.decode(bytes.subarray(8));
+        const streamContext: DiagnosticContext = { ...sessionContext, streamId };
+
+        logEvent("info", streamContext, "wisp_connect_requested",
+          "[WispCloud] Client requested an outbound stream.", {
+            destinationHost: hostname,
+            destinationPort: port,
+            streamType,
+            activeStreams: streams.size,
+            pendingConnections: pendingConnections.size
+          });
 
         // Reject UDP and all unsupported stream types immediately.
         if (streamType !== STREAM_TCP || !hostname || !port) {
+          logEvent("warn", streamContext, "wisp_connect_rejected",
+            "[WispCloud] Rejected an invalid or unsupported stream request.", {
+              reason: streamType !== STREAM_TCP ? "unsupported_stream_type" : "invalid_destination",
+              streamType,
+              destinationHost: hostname,
+              destinationPort: port
+            });
           sendClose(streamId, 0x03);
           return;
         }
@@ -681,6 +756,16 @@ export default {
           connectingSockets >= MAX_CONNECTING_SOCKETS ||
           streams.size + pendingConnections.size >= MAX_ACTIVE_STREAMS_PER_CLIENT
         ) {
+          logEvent("warn", streamContext, "wisp_connect_rejected",
+            "[WispCloud] Rejected a stream because a client connection limit was reached.", {
+              reason: connectingSockets >= MAX_CONNECTING_SOCKETS
+                ? "max_connecting_sockets" : "max_active_streams",
+              connectingSockets,
+              activeStreams: streams.size,
+              pendingConnections: pendingConnections.size,
+              maxConnectingSockets: MAX_CONNECTING_SOCKETS,
+              maxActiveStreamsPerClient: MAX_ACTIVE_STREAMS_PER_CLIENT
+            });
           sendClose(streamId, 0x03);
           return;
         }
@@ -697,6 +782,7 @@ export default {
             hostname,
             port,
             env,
+            streamContext,
             connectionController.signal
           );
           socket = outbound.socket;
@@ -727,14 +813,12 @@ export default {
           // The client may close the stream while its handshake is pending.
           if (entry.closed || streams.get(streamId) !== entry) return;
 
-          console.info({
-            event: "outbound_stream_ready",
-            message: "[WispCloud] Outbound stream ready.",
-            streamId,
-            destinationHost: hostname,
-            destinationPort: port,
-            route: outbound.route
-          });
+          logEvent("info", streamContext, "outbound_stream_ready",
+            "[WispCloud] Outbound stream ready.", {
+              destinationHost: hostname,
+              destinationPort: port,
+              route: outbound.route
+            });
           server.send(makeContinuePacket(streamId, BUFFER_SIZE));
 
           // Pipe TCP socket reads back to the Wisp client.
@@ -749,72 +833,64 @@ export default {
                 if (value && value.byteLength > 0) {
                   if (!entry!.firstDestinationDataLogged) {
                     entry!.firstDestinationDataLogged = true;
-                    console.info({
-                      event: "first_destination_response",
-                      message: "[WispCloud] First destination response received.",
-                      streamId,
-                      destinationHost: entry!.hostname,
-                      destinationPort: entry!.port,
-                      route: entry!.route,
-                      bytes: value.byteLength
-                    });
+                    entry!.firstDestinationDataAt = Date.now();
+                    logEvent("info", streamContext, "first_destination_response",
+                      "[WispCloud] First destination response received.", {
+                        destinationHost: entry!.hostname,
+                        destinationPort: entry!.port,
+                        route: entry!.route,
+                        bytes: value.byteLength,
+                        elapsedMs: entry!.firstDestinationDataAt - entry!.startedAt
+                      });
                   }
                   server.send(makeDataPacket(streamId, value));
                   entry!.destinationToClientBytes += value.byteLength;
                 }
               }
               if (!entry!.closed) {
-                console.info({
-                  event: "destination_tcp_stream_ended",
-                  message: "[WispCloud] Destination TCP stream ended.",
-                  streamId,
-                  destinationHost: entry!.hostname,
-                  destinationPort: entry!.port,
-                  route: entry!.route
-                });
-                closeStream(streamId, 0x02);
+                logEvent("info", streamContext, "destination_tcp_stream_ended",
+                  "[WispCloud] Destination TCP stream ended.", {
+                    destinationHost: entry!.hostname,
+                    destinationPort: entry!.port,
+                    route: entry!.route
+                  });
+                closeStream(streamId, 0x02, true, "destination_eof");
               }
             } catch (error) {
               // Closing a Wisp stream also closes its TCP socket. The pending
               // reader.read() may then reject with "This socket has been closed."
               // Treat that expected shutdown race as informational, not a failure.
               if (entry!.closed || streams.get(streamId) !== entry) {
-                console.info({
-                  event: "destination_read_stopped_after_stream_close",
-                  message: "[WispCloud] Destination read stopped after stream was already closed.",
-                  streamId,
+                logEvent("info", streamContext, "destination_read_stopped_after_stream_close",
+                  "[WispCloud] Destination read stopped after stream was already closed.", {
+                    destinationHost: entry!.hostname,
+                    destinationPort: entry!.port,
+                    route: entry!.route,
+                    error: describeConnectionError(error)
+                  });
+                return;
+              }
+
+              logEvent("error", streamContext, "destination_read_or_wisp_send_error",
+                "[WispCloud] Error reading from destination or sending data to Wisp client.", {
                   destinationHost: entry!.hostname,
                   destinationPort: entry!.port,
                   route: entry!.route,
                   error: describeConnectionError(error)
                 });
-                return;
-              }
-
-              console.error({
-                event: "destination_read_or_wisp_send_error",
-                message: "[WispCloud] Error reading from destination or sending data to Wisp client.",
-                streamId,
-                destinationHost: entry!.hostname,
-                destinationPort: entry!.port,
-                route: entry!.route,
-                error: describeConnectionError(error)
-              });
-              closeStream(streamId, 0x04);
+              closeStream(streamId, 0x04, true, "destination_read_or_wisp_send_error");
             } finally {
               try { reader?.releaseLock(); } catch {}
             }
           })();
         } catch (error) {
           if (!connectionController.signal.aborted) {
-            console.error({
-              event: "outbound_stream_setup_failed",
-              message: "[WispCloud] Outbound stream setup failed.",
-              streamId,
-              destinationHost: hostname,
-              destinationPort: port,
-              error: describeConnectionError(error)
-            });
+            logEvent("error", streamContext, "outbound_stream_setup_failed",
+              "[WispCloud] Outbound stream setup failed.", {
+                destinationHost: hostname,
+                destinationPort: port,
+                error: describeConnectionError(error)
+              });
           }
           // Client cancellation is not a connection failure and must not echo CLOSE.
           if (connectionController.signal.aborted) {
@@ -844,49 +920,65 @@ export default {
           entry.clientToDestinationBytes += payload.byteLength;
           if (!entry.firstClientDataLogged && payload.byteLength > 0) {
             entry.firstClientDataLogged = true;
-            console.info({
-              event: "first_client_payload_forwarded",
-              message: "[WispCloud] First client payload forwarded to destination.",
-              streamId,
-              destinationHost: entry.hostname,
-              destinationPort: entry.port,
-              route: entry.route,
-              bytes: payload.byteLength
-            });
+            entry.firstClientDataAt = Date.now();
+            logEvent("info", { ...sessionContext, streamId }, "first_client_payload_forwarded",
+              "[WispCloud] First client payload forwarded to destination.", {
+                destinationHost: entry.hostname,
+                destinationPort: entry.port,
+                route: entry.route,
+                bytes: payload.byteLength,
+                elapsedMs: entry.firstClientDataAt - entry.startedAt
+              });
           }
           if (!entry.closed && streams.get(streamId) === entry) {
             server.send(makeContinuePacket(streamId, BUFFER_SIZE));
           }
         } catch (error) {
-          console.error({
-            event: "client_payload_write_error",
-            message: "[WispCloud] Error writing client payload to destination.",
-            streamId,
-            destinationHost: entry.hostname,
-            destinationPort: entry.port,
-            route: entry.route,
-            payloadBytes: payload.byteLength,
-            error: describeConnectionError(error)
-          });
-          if (!entry.closed) closeStream(streamId, 0x04);
+          logEvent("error", { ...sessionContext, streamId }, "client_payload_write_error",
+            "[WispCloud] Error writing client payload to destination.", {
+              destinationHost: entry.hostname,
+              destinationPort: entry.port,
+              route: entry.route,
+              payloadBytes: payload.byteLength,
+              error: describeConnectionError(error)
+            });
+          if (!entry.closed) closeStream(streamId, 0x04, true, "client_payload_write_error");
         }
         return;
       }
 
       if (packetType === PKT_CLOSE) {
         // Cancel a connection still resolving/connecting/negotiating SOCKS5.
-        pendingConnections.get(streamId)?.abort();
+        const pending = pendingConnections.get(streamId);
+        if (pending) {
+          logEvent("info", { ...sessionContext, streamId }, "wisp_pending_connect_cancelled",
+            "[WispCloud] Client cancelled a connection before setup completed.");
+          pending.abort();
+        }
         // The peer already sent CLOSE; clean up without echoing another CLOSE.
-        closeStream(streamId, bytes.byteLength >= 6 ? view.getUint8(5) : 0x01, false);
+        closeStream(
+          streamId,
+          bytes.byteLength >= 6 ? view.getUint8(5) : 0x01,
+          false,
+          "client_close_packet"
+        );
       }
     });
 
-    server.addEventListener("close", () => {
+    server.addEventListener("close", (event: CloseEvent) => {
+      logEvent("info", sessionContext, "wisp_session_closed",
+        "[WispCloud] Wisp WebSocket session closed.", {
+          closeCode: event.code,
+          closeReason: event.reason || null,
+          wasClean: event.wasClean,
+          activeStreams: streams.size,
+          pendingConnections: pendingConnections.size
+        });
       for (const controller of pendingConnections.values()) {
         controller.abort();
       }
       for (const streamId of Array.from(streams.keys())) {
-        closeStream(streamId, 0x01, false);
+        closeStream(streamId, 0x01, false, "websocket_closed");
       }
     });
 

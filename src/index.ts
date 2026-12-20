@@ -288,32 +288,9 @@ const CLOUDFLARE_IPV6_CIDRS = [
 
 const CLOUDFLARE_DNS_RESOLVER_IPS = new Set(["1.1.1.1", "1.0.0.1"]);
 const SOCKS5_FIRST_HOSTS = new Set(["1.1.1.1", "1.0.0.1", "one.one.one.one"]);
-const DNS_LOOKUP_TIMEOUT_MS = 1500;
-const DNS_CLASSIFICATION_POSITIVE_CACHE_TTL_MS = 10 * 60_000;
-const DNS_CLASSIFICATION_NEGATIVE_CACHE_TTL_MS = 2 * 60_000;
-const DNS_CLASSIFICATION_CACHE_MAX_ENTRIES = 256;
-
-interface DnsJsonAnswer {
-  type?: number;
-  data?: string;
-}
-
-interface DnsJsonResponse {
-  Status?: number;
-  Answer?: DnsJsonAnswer[];
-}
-
-const cloudflareClassificationCache = new Map<
-  string,
-  { isCloudflare: boolean; expiresAt: number }
->();
-// Coalesce simultaneous DNS classifications for the same hostname.
-const cloudflareClassificationInflight = new Map<string, Promise<boolean>>();
-
-// Prevent stalled destinations or SOCKS5 servers from occupying a connection
-// slot indefinitely. Direct failures still proceed to the SOCKS5 fallback.
+// Bound connection attempts. Cloudflare IP literals use SOCKS5; hostnames
+// use direct TCP first and SOCKS5 fallback.
 const OUTBOUND_CONNECT_TIMEOUT_MS = 3_500;
-
 function createAttemptSignal(parent?: AbortSignal): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(OUTBOUND_CONNECT_TIMEOUT_MS);
   return parent ? AbortSignal.any([parent, timeoutSignal]) : timeoutSignal;
@@ -477,82 +454,11 @@ async function resolveDnsAddresses(
 
 function getKnownSocks5FirstDecision(hostname: string): boolean | null {
   const normalizedHost = hostname.trim().replace(/\.$/, "").toLowerCase();
-  if (SOCKS5_FIRST_HOSTS.has(normalizedHost) || isCloudflareAddress(normalizedHost)) {
-    return true;
-  }
-
-  // A syntactically valid non-Cloudflare IP literal needs no DNS lookup.
-  if (parseIPv4(normalizedHost) !== null || parseIPv6(normalizedHost) !== null) {
-    return false;
-  }
-
-  const cached = cloudflareClassificationCache.get(normalizedHost);
-  if (cached) {
-    if (cached.expiresAt > Date.now()) return cached.isCloudflare;
-    cloudflareClassificationCache.delete(normalizedHost);
-  }
-
+  if (SOCKS5_FIRST_HOSTS.has(normalizedHost) || isCloudflareAddress(normalizedHost)) return true;
+  if (parseIPv4(normalizedHost) !== null || parseIPv6(normalizedHost) !== null) return false;
   return null;
 }
 
-async function shouldUseSocks5First(
-  hostname: string,
-  signal?: AbortSignal
-): Promise<boolean> {
-  const knownDecision = getKnownSocks5FirstDecision(hostname);
-  if (knownDecision !== null) return knownDecision;
-
-  const normalizedHost = hostname.trim().replace(/\.$/, "").toLowerCase();
-
-  // Reuse an in-progress A/AAAA lookup rather than issuing duplicate DNS
-  // requests when several streams connect to the same hostname at once.
-  let lookup = cloudflareClassificationInflight.get(normalizedHost);
-  if (!lookup) {
-    lookup = (async () => {
-      const [ipv4Addresses, ipv6Addresses] = await Promise.all([
-        resolveDnsAddresses(normalizedHost, 1),
-        resolveDnsAddresses(normalizedHost, 28)
-      ]);
-      const addresses = [...(ipv4Addresses ?? []), ...(ipv6Addresses ?? [])];
-      const isCloudflare = addresses.some(address => isCloudflareAddress(address));
-
-      // A positive result is definitive even if the other record type failed.
-      // Cache a negative result only when both DNS queries completed successfully.
-      const classificationIsDefinitive =
-        isCloudflare || (ipv4Addresses !== null && ipv6Addresses !== null);
-
-      if (classificationIsDefinitive) {
-        if (cloudflareClassificationCache.size >= DNS_CLASSIFICATION_CACHE_MAX_ENTRIES) {
-          const oldestKey = cloudflareClassificationCache.keys().next().value;
-          if (oldestKey !== undefined) cloudflareClassificationCache.delete(oldestKey);
-        }
-
-        cloudflareClassificationCache.set(normalizedHost, {
-          isCloudflare,
-          expiresAt: Date.now() + (
-            isCloudflare
-              ? DNS_CLASSIFICATION_POSITIVE_CACHE_TTL_MS
-              : DNS_CLASSIFICATION_NEGATIVE_CACHE_TTL_MS
-          )
-        });
-      }
-
-      return isCloudflare;
-    })();
-
-    cloudflareClassificationInflight.set(normalizedHost, lookup);
-  }
-
-  try {
-    const result = await lookup;
-    throwIfAborted(signal);
-    return result;
-  } finally {
-    if (cloudflareClassificationInflight.get(normalizedHost) === lookup) {
-      cloudflareClassificationInflight.delete(normalizedHost);
-    }
-  }
-}
 function redactNetworkTargets(value: string): string {
   return value.replace(
     /\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b/gi,
@@ -662,106 +568,39 @@ async function connectViaSocks5(
  * If DNS identifies Cloudflare first, cancel direct TCP and use SOCKS5.
  */
 async function createOutboundSocket(
-  hostname: string,
-  port: number,
-  env: Env,
-  signal?: AbortSignal
+  hostname: string, port: number, env: Env, signal?: AbortSignal
 ): Promise<OutboundConnection> {
-  const connectSocks5First = async (): Promise<OutboundConnection> => {
+  const socks5First = async (): Promise<OutboundConnection> => {
     try {
       return await connectViaSocks5(hostname, port, env, createAttemptSignal(signal));
     } catch (error) {
-      if (!signal?.aborted) {
-        console.error("[WispCloud] SOCKS5-first outbound connection failed.", {
-          destinationPort: port,
-          upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),
-          upstreamPort: String(env.UPSTREAM_PORT ?? DEFAULT_UPSTREAM_PORT),
-          error: describeConnectionError(error)
-        });
-      }
+      if (!signal?.aborted) console.error("[WispCloud] SOCKS5-first connection failed.", {
+        destinationPort: port,
+        upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),
+        upstreamPort: String(env.UPSTREAM_PORT ?? DEFAULT_UPSTREAM_PORT),
+        error: describeConnectionError(error)
+      });
       throw error;
     }
   };
 
-  const knownDecision = getKnownSocks5FirstDecision(hostname);
-  if (knownDecision === true) {
-    return connectSocks5First();
-  }
+  // Direct Worker TCP connections to Cloudflare IP ranges are blocked.
+  if (getKnownSocks5FirstDecision(hostname) === true) return socks5First();
 
   let directError: unknown;
-
-  if (knownDecision === null) {
-    // Start classification and direct TCP together. Either can win; a slow
-    // DNS resolver never adds its timeout to the direct connection path.
-    const classificationAttempt = shouldUseSocks5First(hostname, signal).then(
-      isCloudflare => ({ type: "classification" as const, isCloudflare }),
-      error => ({ type: "classification-error" as const, error })
-    );
-
-    const directAbortController = new AbortController();
-    const directSignal = AbortSignal.any([
-      createAttemptSignal(signal),
-      directAbortController.signal
-    ]);
-    const directAttempt = connectDirect(hostname, port, directSignal).then(
-      outbound => ({ type: "connected" as const, outbound }),
-      error => ({ type: "failed" as const, error })
-    );
-
-    const firstResult = await Promise.race([classificationAttempt, directAttempt]);
-
-    if (firstResult.type === "classification" && firstResult.isCloudflare) {
-      // DNS identified a Cloudflare destination before direct TCP completed.
-      // Stop the losing attempt so it cannot leak a socket or occupy a slot.
-      directAbortController.abort();
-      const directResult = await directAttempt;
-      if (directResult.type === "connected") {
-        try { await directResult.outbound.socket.close(); } catch {}
-      }
-      return connectSocks5First();
-    }
-
-    if (firstResult.type === "connected") {
-      return firstResult.outbound;
-    }
-
-    if (firstResult.type === "failed") {
-      directError = firstResult.error;
-    } else {
-      // A non-Cloudflare or inconclusive DNS result leaves direct TCP preferred.
-      if (signal?.aborted) throwIfAborted(signal);
-      const directResult = await directAttempt;
-      if (directResult.type === "connected") return directResult.outbound;
-      directError = directResult.error;
-    }
-  } else {
-    // A cached non-Cloudflare classification or non-Cloudflare IP literal
-    // keeps the normal direct-first behavior.
-    try {
-      return await connectDirect(hostname, port, createAttemptSignal(signal));
-    } catch (error) {
-      directError = error;
-    }
+  try {
+    return await connectDirect(hostname, port, createAttemptSignal(signal));
+  } catch (error) {
+    directError = error;
   }
-
-  // Client cancellation must not trigger a second outbound attempt.
   if (signal?.aborted) throw directError;
 
   console.warn("[WispCloud] Direct TCP failed; attempting SOCKS5 fallback.", {
-    destinationPort: port,
-    error: describeConnectionError(directError)
+    destinationPort: port, error: describeConnectionError(directError)
   });
-
   try {
-    const outbound = await connectViaSocks5(
-      hostname,
-      port,
-      env,
-      createAttemptSignal(signal)
-    );
-    console.info("[WispCloud] SOCKS5 fallback connected successfully.", {
-      destinationPort: port
-    });
+    const outbound = await connectViaSocks5(hostname, port, env, createAttemptSignal(signal));
+    console.info("[WispCloud] SOCKS5 fallback connected successfully.", { destinationPort: port });
     return outbound;
   } catch (fallbackError) {
     if (signal?.aborted) throw fallbackError;
@@ -772,10 +611,7 @@ async function createOutboundSocket(
       upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),
       upstreamPort: String(env.UPSTREAM_PORT ?? DEFAULT_UPSTREAM_PORT)
     });
-    throw new Error(
-      "Direct TCP and SOCKS5 connections both failed.",
-      { cause: fallbackError }
-    );
+    throw new Error("Direct TCP and SOCKS5 connections both failed.", { cause: fallbackError });
   }
 }
 // Cloudflare limits simultaneous outbound connections that are still

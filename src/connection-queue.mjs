@@ -103,3 +103,10 @@ export class BoundedConnectionQueue {
     }
   }
 }
+
+/** Count active and pending stream IDs as a union, not as two totals. */
+export function countUniqueStreamIds(activeIds, pendingIds) {
+  const unique = new Set(activeIds);
+  for (const id of pendingIds) unique.add(id);
+  return unique.size;
+}

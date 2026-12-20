@@ -34,6 +34,15 @@ function describeCloseReason(reason: number): string {
   }
 }
 
+interface PendingConnection {
+  controller: AbortController;
+  hostname: string;
+  port: number;
+  queuedData: Uint8Array[];
+  queuedDataBytes: number;
+  firstQueuedDataLogged: boolean;
+}
+
 interface StreamEntry {
   writer: WritableStreamDefaultWriter<Uint8Array>;
   socket: Socket;
@@ -58,7 +67,10 @@ const PKT_CLOSE = 0x04;
 const PKT_INFO = 0x05;
 
 const STREAM_TCP = 0x01;
+// Wisp v1 clients may send up to BUFFER_SIZE DATA packets immediately after
+// CONNECT, before the outbound socket is ready. Buffer that initial window.
 const BUFFER_SIZE = 128;
+const MAX_PENDING_DATA_BYTES = 1024 * 1024;
 
 // Required SOCKS5 upstream bindings. The port defaults to 1080.
 const DEFAULT_UPSTREAM_PORT = 1080;
@@ -568,10 +580,10 @@ async function createOutboundSocket(
     });
   }
 }
-// Cloudflare limits simultaneous outbound connections that are still
-// establishing. Established sockets no longer count toward that limit.
-// Per-WebSocket limits: cap handshakes separately from established streams.
-const MAX_CONNECTING_SOCKETS = 15;
+// Cloudflare permits up to six simultaneous outbound connection attempts per
+// invocation. Keep this cap aligned so attempts do not pile up behind the
+// platform limit.
+const MAX_CONNECTING_SOCKETS = 6;
 const MAX_ACTIVE_STREAMS_PER_CLIENT = 128;
 
 function makeContinuePacket(streamId: number, remaining: number): Uint8Array {
@@ -646,7 +658,7 @@ export default {
       });
 
     const streams = new Map<number, StreamEntry>();
-    const pendingConnections = new Map<number, AbortController>();
+    const pendingConnections = new Map<number, PendingConnection>();
     const decoder = new TextDecoder();
     let connectingSockets = 0;
 
@@ -777,7 +789,15 @@ export default {
         }
 
         const connectionController = new AbortController();
-        pendingConnections.set(streamId, connectionController);
+        const pendingConnection: PendingConnection = {
+          controller: connectionController,
+          hostname,
+          port,
+          queuedData: [],
+          queuedDataBytes: 0,
+          firstQueuedDataLogged: false
+        };
+        pendingConnections.set(streamId, pendingConnection);
         connectingSockets++;
         let socket: Socket | undefined;
         let entry: StreamEntry | undefined;
@@ -810,20 +830,57 @@ export default {
             closed: false
           };
           streams.set(streamId, entry);
-          pendingConnections.delete(streamId);
 
           // connect() can return before the TCP handshake completes.
           // Await opened so asynchronous destination/runtime errors are caught.
           await socket.opened;
 
-          // The client may close the stream while its handshake is pending.
-          if (entry.closed || streams.get(streamId) !== entry) return;
+          // Wisp v1 permits the client to send DATA immediately after CONNECT.
+          // Those packets arrive while this async message handler is awaiting
+          // the outbound connection, so the DATA handler queues them in
+          // pendingConnection. Flush that queue before granting more credits.
+          if (
+            entry.closed ||
+            streams.get(streamId) !== entry ||
+            connectionController.signal.aborted
+          ) return;
 
+          let flushedPackets = 0;
+          while (pendingConnection.queuedData.length > 0) {
+            const payload = pendingConnection.queuedData.shift()!;
+            pendingConnection.queuedDataBytes -= payload.byteLength;
+            await writer.write(payload);
+            entry.clientToDestinationBytes += payload.byteLength;
+            flushedPackets++;
+
+            if (!entry.firstClientDataLogged && payload.byteLength > 0) {
+              entry.firstClientDataLogged = true;
+              entry.firstClientDataAt = Date.now();
+              logEvent("info", streamContext, "first_client_payload_forwarded",
+                "[WispCloud] First client payload forwarded to destination.", {
+                  destinationHost: entry.hostname,
+                  destinationPort: entry.port,
+                  route: entry.route,
+                  bytes: payload.byteLength,
+                  elapsedMs: entry.firstClientDataAt - entry.startedAt,
+                  bufferedDuringConnect: true
+                });
+            }
+
+            if (
+              entry.closed ||
+              streams.get(streamId) !== entry ||
+              connectionController.signal.aborted
+            ) return;
+          }
+
+          pendingConnections.delete(streamId);
           logEvent("info", streamContext, "outbound_stream_ready",
             "[WispCloud] Outbound stream ready.", {
               destinationHost: hostname,
               destinationPort: port,
-              route: outbound.route
+              route: outbound.route,
+              bufferedClientPacketsFlushed: flushedPackets
             });
           server.send(makeContinuePacket(streamId, BUFFER_SIZE));
 
@@ -908,7 +965,7 @@ export default {
             sendClose(streamId, 0x04);
           }
         } finally {
-          if (pendingConnections.get(streamId) === connectionController) {
+          if (pendingConnections.get(streamId) === pendingConnection) {
             pendingConnections.delete(streamId);
           }
           connectingSockets--;
@@ -917,10 +974,55 @@ export default {
       }
 
       if (packetType === PKT_DATA) {
+        const payload = bytes.subarray(5);
+        const pending = pendingConnections.get(streamId);
+
+        // A Wisp v1 client may legally send data before CONNECT setup finishes.
+        // Never drop its TLS ClientHello (or any other early TCP payload).
+        if (pending) {
+          if (
+            pending.queuedData.length >= BUFFER_SIZE ||
+            pending.queuedDataBytes + payload.byteLength > MAX_PENDING_DATA_BYTES
+          ) {
+            logEvent("error", { ...sessionContext, streamId }, "wisp_pending_data_limit_exceeded",
+              "[WispCloud] Pending DATA buffer limit exceeded while connecting.", {
+                destinationHost: pending.hostname,
+                destinationPort: pending.port,
+                queuedPackets: pending.queuedData.length,
+                queuedBytes: pending.queuedDataBytes,
+                incomingBytes: payload.byteLength,
+                maxQueuedPackets: BUFFER_SIZE,
+                maxQueuedBytes: MAX_PENDING_DATA_BYTES
+              });
+            pending.controller.abort(new Error("Pending Wisp DATA buffer limit exceeded."));
+            const activeEntry = streams.get(streamId);
+            if (activeEntry && !activeEntry.closed) {
+              closeStream(streamId, 0x04, true, "pending_data_buffer_limit");
+            } else {
+              sendClose(streamId, 0x04);
+            }
+            return;
+          }
+
+          pending.queuedData.push(payload.slice());
+          pending.queuedDataBytes += payload.byteLength;
+          if (!pending.firstQueuedDataLogged) {
+            pending.firstQueuedDataLogged = true;
+            logEvent("info", { ...sessionContext, streamId }, "client_payload_buffered_while_connecting",
+              "[WispCloud] Buffered client DATA while outbound connection was being established.", {
+                destinationHost: pending.hostname,
+                destinationPort: pending.port,
+                firstPacketBytes: payload.byteLength,
+                queuedPackets: pending.queuedData.length,
+                queuedBytes: pending.queuedDataBytes
+              });
+          }
+          return;
+        }
+
         const entry = streams.get(streamId);
         if (!entry || entry.closed) return;
 
-        const payload = bytes.subarray(5);
         try {
           await entry.writer.write(payload);
           entry.clientToDestinationBytes += payload.byteLength;
@@ -959,7 +1061,7 @@ export default {
         if (pending) {
           logEvent("info", { ...sessionContext, streamId }, "wisp_pending_connect_cancelled",
             "[WispCloud] Client cancelled a connection before setup completed.");
-          pending.abort();
+          pending.controller.abort();
         }
         // The peer already sent CLOSE; clean up without echoing another CLOSE.
         closeStream(
@@ -989,12 +1091,12 @@ export default {
           activeStreams: streams.size,
           pendingConnections: pendingConnections.size
         });
-      for (const [streamId, controller] of pendingConnections) {
+      for (const [streamId, pending] of pendingConnections) {
         logEvent("info", { ...sessionContext, streamId }, "wisp_pending_connect_cancelled",
           "[WispCloud] Pending connection cancelled because the WebSocket session closed.", {
             reason: "websocket_closed"
           });
-        controller.abort();
+        pending.controller.abort();
       }
       for (const streamId of Array.from(streams.keys())) {
         closeStream(streamId, 0x01, false, "websocket_closed");

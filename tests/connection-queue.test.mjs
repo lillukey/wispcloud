@@ -145,3 +145,33 @@ test("counts queued, connecting, and active IDs once during transitions", () => 
   assert.equal(countUniqueStreamIds([], [1, 2, 3]), 3);
   assert.equal(countUniqueStreamIds([1, 2, 3], []), 3);
 });
+
+test("releases a slot and continues after a synchronous start error", async () => {
+  const started = [];
+  const errors = [];
+  const gate = deferred();
+  const queue = new BoundedConnectionQueue({
+    maxRunning: 1,
+    maxQueued: 3,
+    timeoutMs: 1000,
+    start(id) {
+      started.push(id);
+      if (id === "throws") throw new Error("synthetic synchronous start error");
+      return gate.promise;
+    },
+    onTimeout() {},
+    onStartError(id, error) {
+      errors.push([id, error.message]);
+    }
+  });
+
+  queue.enqueue("throws");
+  queue.enqueue("next");
+  assert.deepEqual(started, ["throws", "next"]);
+  assert.deepEqual(errors, [["throws", "synthetic synchronous start error"]]);
+  assert.equal(queue.runningCount, 1);
+  gate.resolve();
+  await tick();
+  assert.equal(queue.runningCount, 0);
+  queue.close();
+});

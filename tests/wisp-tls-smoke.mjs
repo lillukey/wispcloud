@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 const WISP_URL = process.env.WISP_URL ?? "wss://wispcloud.lucas0li0825.workers.dev/";
 const EXPECTED_BUILD_ID = process.env.EXPECTED_BUILD_ID ?? "2026-12-20-wisp-queue-v1";
 const ORIGIN = "https://lillukey.github.io";
+const MAX_DATA_FRAME_PAYLOAD = 256;
 
 function withTimeout(promise, milliseconds, label) {
   let timer;
@@ -212,7 +213,35 @@ class WispTunnelStream extends Duplex {
       return;
     }
     const payload = Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(chunk, encoding);
-    this.writeQueue.push({ payload, callback });
+    const chunks = [];
+    for (let offset = 0; offset < payload.length; offset += MAX_DATA_FRAME_PAYLOAD) {
+      chunks.push(payload.subarray(offset, offset + MAX_DATA_FRAME_PAYLOAD));
+    }
+    if (chunks.length === 0) {
+      callback();
+      return;
+    }
+
+    // Split large TLS writes across multiple Wisp DATA packets. This exercises
+    // ordered pre-connect buffering rather than relying on a single DATA frame.
+    let remaining = chunks.length;
+    let finished = false;
+    const completeChunk = error => {
+      if (finished) return;
+      if (error) {
+        finished = true;
+        callback(error);
+        return;
+      }
+      remaining--;
+      if (remaining === 0) {
+        finished = true;
+        callback();
+      }
+    };
+    for (const part of chunks) {
+      this.writeQueue.push({ payload: part, callback: completeChunk });
+    }
     this.flushWrites();
   }
 
@@ -352,8 +381,8 @@ async function testHighConcurrencyBurst(session) {
       async run() {
         try {
           await handshake;
-          if (tunnel.sentBeforeStreamReady < 1) {
-            throw new Error(hostname + " burst request did not exercise early Wisp DATA.");
+          if (tunnel.sentBeforeStreamReady < 2) {
+            throw new Error(hostname + " burst request did not exercise multi-packet early Wisp DATA.");
           }
 
           const headersPromise = new Promise((resolve, reject) => {

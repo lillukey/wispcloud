@@ -368,7 +368,7 @@ async function testHighConcurrencyBurst(session) {
             };
             const onData = chunk => {
               received = Buffer.concat([received, chunk]);
-              const headerEnd = received.indexOf("\\r\\n\\r\\n");
+              const headerEnd = received.indexOf("\r\n\r\n");
               if (headerEnd !== -1) {
                 cleanup();
                 resolve(received.subarray(0, headerEnd).toString("latin1"));
@@ -382,14 +382,14 @@ async function testHighConcurrencyBurst(session) {
           });
 
           tlsSocket.write(
-            "GET " + path + " HTTP/1.1\\r\\nHost: " + hostname + "\\r\\n" +
-            "User-Agent: WispCloud-Burst-Regression/1.0\\r\\n" +
-            "Accept: */*\\r\\nConnection: close\\r\\n\\r\\n"
+            "GET " + path + " HTTP/1.1\r\nHost: " + hostname + "\r\n" +
+            "User-Agent: WispCloud-Burst-Regression/1.0\r\n" +
+            "Accept: */*\r\nConnection: close\r\n\r\n"
           );
 
           const headers = await withTimeout(headersPromise, 30000, hostname + " burst HTTP response");
-          const statusLine = headers.split("\\r\\n", 1)[0];
-          const match = statusLine.match(/^HTTP\\/\\d(?:\\.\\d)?\\s+(\\d{3})\\b/);
+          const statusLine = headers.split("\r\n", 1)[0];
+          const match = statusLine.match(/^HTTP\/\d(?:\.\d)?\s+(\d{3})\b/);
           const status = match ? Number(match[1]) : 0;
           if (status < 200 || status >= 400) {
             throw new Error(hostname + " burst request returned unexpected status: " + statusLine);

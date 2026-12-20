@@ -762,9 +762,9 @@ export default {
       const port = pendingConnection.port;
       const connectionController = pendingConnection.controller;
       let socket: Socket | undefined;
-        let entry: StreamEntry | undefined;
+      let entry: StreamEntry | undefined;
 
-        try {
+      try {
           // Direct TCP is attempted first; SOCKS5 is used if direct TCP fails.
           const outbound = await createOutboundSocket(
             hostname,

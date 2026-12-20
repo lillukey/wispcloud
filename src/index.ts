@@ -819,8 +819,9 @@ export default {
             streamContext,
             connectionController.signal
           );
-          // Keep the slot until the initial DATA queue is flushed. This bounds
-          // the number of per-stream pre-connect buffers retained by a session.
+          // Keep the setup slot until initial DATA is flushed so handoff only
+          // occurs after the stream is usable. Separate per-session and isolate
+          // byte budgets bound queued and in-flight payload memory.
           socket = outbound.socket;
           throwIfAborted(connectionController.signal);
 

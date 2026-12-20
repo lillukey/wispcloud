@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BoundedConnectionQueue } from "../src/connection-queue.mjs";
+import { BoundedConnectionQueue, countUniqueStreamIds } from "../src/connection-queue.mjs";
 
 function deferred() {
   let resolve;
@@ -137,4 +137,11 @@ test("clears queued timers and drops waiters when the session closes", async () 
   assert.equal(queue.queuedCount, 0);
   assert.equal(queue.enqueue("late"), false);
   first.resolve();
+});
+
+test("counts queued, connecting, and active IDs once during transitions", () => {
+  // IDs 3 and 4 exist in both maps while their early DATA is being flushed.
+  assert.equal(countUniqueStreamIds([1, 2, 3, 4], [3, 4, 5, 6]), 6);
+  assert.equal(countUniqueStreamIds([], [1, 2, 3]), 3);
+  assert.equal(countUniqueStreamIds([1, 2, 3], []), 3);
 });

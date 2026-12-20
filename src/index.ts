@@ -1,5 +1,5 @@
 import { connect } from "cloudflare:sockets";
-import { BoundedConnectionQueue } from "./connection-queue.mjs";
+import { BoundedConnectionQueue, countUniqueStreamIds } from "./connection-queue.mjs";
 
 interface OutboundConnection {
   socket: Socket;
@@ -1036,9 +1036,10 @@ export default {
         // Count the union of active and pending IDs: queued/connecting streams
         // not yet in streams plus active streams. Transitional IDs in both maps
         // are counted once, so the per-client limit is never double-counted.
-        const pendingOnlyConnections = Array.from(pendingConnections.keys())
-          .filter(id => !streams.has(id)).length;
-        const activeStreamCount = streams.size + pendingOnlyConnections;
+        const activeStreamCount = countUniqueStreamIds(
+          streams.keys(),
+          pendingConnections.keys()
+        );
 
         if (activeStreamCount >= MAX_ACTIVE_STREAMS_PER_CLIENT) {
           logEvent("warn", streamContext, "wisp_connect_rejected",

@@ -157,7 +157,7 @@ class WispTcpTunnel extends Duplex {
   }
 }
 
-async function testHttpsThroughWisp(hostname) {
+async function testHttpsThroughWisp(hostname, path) {
   const tunnel = new WispTcpTunnel();
   let tlsSocket;
 
@@ -197,7 +197,7 @@ async function testHttpsThroughWisp(hostname) {
     });
 
     tlsSocket.write(
-      "GET /cdn-cgi/trace HTTP/1.1\r\nHost: " + hostname + "\r\n" +
+      "GET " + path + " HTTP/1.1\r\nHost: " + hostname + "\r\n" +
       "User-Agent: WispCloud-TLS-Integration-Test/1.0\r\n" +
       "Accept: */*\r\nConnection: close\r\n\r\n"
     );
@@ -219,6 +219,9 @@ async function testHttpsThroughWisp(hostname) {
 }
 
 await waitForDeployment();
-for (const hostname of ["www.cloudflare.com", "github.com"]) {
-  await testHttpsThroughWisp(hostname);
+for (const [hostname, path] of [
+  ["www.cloudflare.com", "/cdn-cgi/trace"],
+  ["github.com", "/"]
+]) {
+  await testHttpsThroughWisp(hostname, path);
 }

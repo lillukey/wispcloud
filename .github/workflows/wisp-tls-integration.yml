@@ -1,0 +1,40 @@
+name: Wisp TLS integration
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - ".github/workflows/wisp-tls-integration.yml"
+      - "wrangler.jsonc"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wisp-tls-integration-main
+  cancel-in-progress: true
+
+jobs:
+  tls-through-wisp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install WebSocket test dependency
+        run: npm --prefix tests install --no-package-lock
+
+      - name: Test HTTPS through WispCloud SOCKS5 tunnel
+        env:
+          WISP_URL: wss://wispcloud.lucas0li0825.workers.dev/
+          EXPECTED_BUILD_ID: 2026-12-20-wisp-early-data-fix
+        run: node tests/wisp-tls-smoke.mjs

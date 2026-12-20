@@ -4,6 +4,7 @@ export interface BoundedConnectionQueueOptions<T> {
   timeoutMs: number;
   start: (value: T) => void | Promise<void>;
   onTimeout: (value: T) => void;
+  onStartError?: (value: T, error: unknown) => void;
 }
 
 export declare class BoundedConnectionQueue<T> {

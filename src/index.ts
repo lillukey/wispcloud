@@ -1,5 +1,5 @@
 import { connect } from "cloudflare:sockets";
-import { BoundedConnectionQueue, countUniqueStreamIds } from "./connection-queue.mjs";
+import { BoundedByteBudget, BoundedConnectionQueue, countUniqueStreamIds } from "./connection-queue.mjs";
 
 interface OutboundConnection {
   socket: Socket;
@@ -93,7 +93,7 @@ const PKT_CONTINUE = 0x03;
 const PKT_CLOSE = 0x04;
 const PKT_INFO = 0x05;
 
-const BUILD_ID = "2026-12-20-wisp-queue-v1";
+const BUILD_ID = "2026-12-20-wisp-queue-v2";
 
 const STREAM_TCP = 0x01;
 // Wisp v1 clients may send up to BUFFER_SIZE DATA packets immediately after
@@ -617,6 +617,14 @@ const MAX_QUEUED_CONNECTIONS = 64;
 const CONNECT_QUEUE_TIMEOUT_MS = 30_000;
 const CONNECTION_SETUP_TIMEOUT_MS = 15_000;
 const MAX_PENDING_DATA_BYTES_PER_SESSION = 8 * 1024 * 1024;
+const MAX_PENDING_DATA_BYTES_PER_ISOLATE = 16 * 1024 * 1024;
+
+// This is an isolate-local resource budget only; it is not used for routing
+// or correctness. It prevents concurrent WebSocket sessions sharing an
+// isolate from each independently consuming their full per-session allowance.
+const pendingDataBudgetPerIsolate = new BoundedByteBudget(
+  MAX_PENDING_DATA_BYTES_PER_ISOLATE
+);
 const MAX_ACTIVE_STREAMS_PER_CLIENT = 128;
 
 function makeContinuePacket(streamId: number, remaining: number): Uint8Array {
@@ -704,11 +712,27 @@ export default {
     const streams = new Map<number, StreamEntry>();
     const pendingConnections = new Map<number, PendingConnection>();
     const decoder = new TextDecoder();
-    let pendingDataBytes = 0;
+    const pendingDataBudgetPerSession = new BoundedByteBudget(
+      MAX_PENDING_DATA_BYTES_PER_SESSION
+    );
+
+    const reservePendingData = (bytes: number): boolean => {
+      if (!pendingDataBudgetPerSession.tryReserve(bytes)) return false;
+      if (!pendingDataBudgetPerIsolate.tryReserve(bytes)) {
+        pendingDataBudgetPerSession.release(bytes);
+        return false;
+      }
+      return true;
+    };
+
+    const releasePendingData = (bytes: number): void => {
+      pendingDataBudgetPerSession.release(bytes);
+      pendingDataBudgetPerIsolate.release(bytes);
+    };
 
     const discardPendingData = (pending: PendingConnection): void => {
       pending.queuedData.length = 0;
-      pendingDataBytes = Math.max(0, pendingDataBytes - pending.queuedDataBytes);
+      releasePendingData(pending.queuedDataBytes);
       pending.queuedDataBytes = 0;
     };
 
@@ -832,7 +856,7 @@ export default {
               connectionController.signal.aborted
             ) return;
             pendingConnection.queuedDataBytes -= payload.byteLength;
-            pendingDataBytes = Math.max(0, pendingDataBytes - payload.byteLength);
+            releasePendingData(payload.byteLength);
             entry.clientToDestinationBytes += payload.byteLength;
             flushedPackets++;
 
@@ -985,29 +1009,38 @@ export default {
         pending.state = "connecting";
         pending.connectStartedAt = Date.now();
 
+        let resolveSetupDeadline: (() => void) | undefined;
+        const setupDeadline = new Promise<void>(resolve => {
+          resolveSetupDeadline = resolve;
+        });
         const setupTimer = setTimeout(() => {
-          if (pendingConnections.get(streamId) !== pending) return;
-
-          const entry = streams.get(streamId);
-          pending.controller.abort(new Error("Outbound connection setup timed out."));
-          discardPendingData(pending);
-
-          if (entry && !entry.closed) {
-            closeStream(streamId, CLOSE_REASON.TRANSFER_TIMEOUT, true, "connection_setup_timeout");
-          } else {
+          if (pendingConnections.get(streamId) === pending) {
+            const entry = streams.get(streamId);
             pendingConnections.delete(streamId);
-            sendClose(streamId, CLOSE_REASON.TRANSFER_TIMEOUT);
-          }
+            pending.controller.abort(new Error("Outbound connection setup timed out."));
+            discardPendingData(pending);
 
-          logEvent("warn", { ...sessionContext, streamId }, "wisp_connect_setup_timeout",
-            "[WispCloud] Outbound setup or initial DATA flush exceeded its deadline.", {
-              destinationHost: pending.hostname,
-              destinationPort: pending.port,
-              setupTimeoutMs: CONNECTION_SETUP_TIMEOUT_MS
-            });
+            if (entry && !entry.closed) {
+              closeStream(streamId, CLOSE_REASON.TRANSFER_TIMEOUT, true, "connection_setup_timeout");
+            } else {
+              sendClose(streamId, CLOSE_REASON.TRANSFER_TIMEOUT);
+            }
+
+            logEvent("warn", { ...sessionContext, streamId }, "wisp_connect_setup_timeout",
+              "[WispCloud] Outbound setup or initial DATA flush exceeded its deadline.", {
+                destinationHost: pending.hostname,
+                destinationPort: pending.port,
+                setupTimeoutMs: CONNECTION_SETUP_TIMEOUT_MS
+              });
+          }
+          // Release the queue slot even if a runtime write promise never settles.
+          resolveSetupDeadline?.();
         }, CONNECTION_SETUP_TIMEOUT_MS);
 
-        return startConnection(streamId, pending).finally(() => clearTimeout(setupTimer));
+        return Promise.race([
+          startConnection(streamId, pending),
+          setupDeadline
+        ]).finally(() => clearTimeout(setupTimer));
       },
       onTimeout: handleQueuedConnectionTimeout,
       onStartError: (streamId, error) => {
@@ -1154,7 +1187,7 @@ export default {
           if (
             pending.queuedData.length >= BUFFER_SIZE ||
             pending.queuedDataBytes + payload.byteLength > MAX_PENDING_DATA_BYTES ||
-            pendingDataBytes + payload.byteLength > MAX_PENDING_DATA_BYTES_PER_SESSION
+            !reservePendingData(payload.byteLength)
           ) {
             logEvent("error", { ...sessionContext, streamId }, "wisp_pending_data_limit_exceeded",
               "[WispCloud] Pending DATA buffer limit exceeded while connecting.", {
@@ -1165,8 +1198,10 @@ export default {
                 incomingBytes: payload.byteLength,
                 maxQueuedPackets: BUFFER_SIZE,
                 maxQueuedBytesPerStream: MAX_PENDING_DATA_BYTES,
-                queuedBytesAcrossSession: pendingDataBytes,
-                maxQueuedBytesPerSession: MAX_PENDING_DATA_BYTES_PER_SESSION
+                queuedBytesAcrossSession: pendingDataBudgetPerSession.used,
+                maxQueuedBytesPerSession: MAX_PENDING_DATA_BYTES_PER_SESSION,
+                queuedBytesAcrossIsolate: pendingDataBudgetPerIsolate.used,
+                maxQueuedBytesPerIsolate: MAX_PENDING_DATA_BYTES_PER_ISOLATE
               });
             if (pending.state === "queued") connectionQueue.cancel(streamId);
             pendingConnections.delete(streamId);
@@ -1184,7 +1219,6 @@ export default {
 
           pending.queuedData.push(payload.slice());
           pending.queuedDataBytes += payload.byteLength;
-          pendingDataBytes += payload.byteLength;
           if (!pending.firstQueuedDataLogged) {
             pending.firstQueuedDataLogged = true;
             logEvent("info", { ...sessionContext, streamId }, "client_payload_buffered_while_connecting",

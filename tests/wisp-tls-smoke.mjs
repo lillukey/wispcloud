@@ -1,5 +1,6 @@
 import WebSocket from "ws";
 import tls from "node:tls";
+import http2 from "node:http2";
 import { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -349,6 +350,60 @@ async function testHttpsThroughWisp(session, streamId, hostname, path) {
   }
 }
 
+async function testHttp2ThroughWisp(session, streamId, hostname, path) {
+  const tunnel = session.createStream(streamId, hostname);
+  const tlsSocket = tls.connect({
+    socket: tunnel,
+    servername: hostname,
+    rejectUnauthorized: true,
+    ALPNProtocols: ["h2"]
+  });
+  let client;
+
+  try {
+    await withTimeout(new Promise((resolve, reject) => {
+      tlsSocket.once("secureConnect", resolve);
+      tlsSocket.once("error", reject);
+    }), 20000, hostname + " HTTP/2 TLS handshake");
+
+    if (tlsSocket.alpnProtocol !== "h2") {
+      throw new Error(hostname + " did not negotiate HTTP/2; ALPN was " + tlsSocket.alpnProtocol);
+    }
+    if (tunnel.sentBeforeStreamReady < 2) {
+      throw new Error(hostname + " HTTP/2 ClientHello was not split across early Wisp DATA packets.");
+    }
+
+    client = http2.connect("https://" + hostname, {
+      createConnection: () => tlsSocket
+    });
+
+    const statusCode = await withTimeout(new Promise((resolve, reject) => {
+      const request = client.request({ ":method": "GET", ":path": path });
+      let status = 0;
+      request.on("response", headers => {
+        status = Number(headers[":status"] ?? 0);
+      });
+      request.on("data", () => {});
+      request.on("error", reject);
+      request.on("end", () => resolve(status));
+      client.once("error", reject);
+      request.end();
+    }), 20000, hostname + " HTTP/2 response");
+
+    if (statusCode < 200 || statusCode >= 400) {
+      throw new Error(hostname + " HTTP/2 returned unexpected status " + statusCode);
+    }
+
+    console.log("PASS " + hostname + ": HTTP/2 " + statusCode +
+      "; TLS " + tlsSocket.getProtocol() +
+      "; early DATA packets " + tunnel.sentBeforeStreamReady);
+  } finally {
+    if (client && !client.destroyed) client.destroy();
+    if (!tlsSocket.destroyed) tlsSocket.destroy();
+    await waitForClose(tunnel);
+  }
+}
+
 async function testHighConcurrencyBurst(session) {
   const targets = [
     { hostname: "cloudflare.com", path: "/" },
@@ -487,6 +542,9 @@ try {
     testHttpsThroughWisp(session, 2, "www.cloudflare.com", "/cdn-cgi/trace"),
     testHttpsThroughWisp(session, 3, "github.com", "/")
   ]);
+
+  // Verify SNI and ALPN negotiation through a real HTTP/2 request.
+  await testHttp2ThroughWisp(session, 4, "cloudflare.com", "/");
 
   // Exercise far more concurrent TLS connections than the six-slot setup cap.
   await testHighConcurrencyBurst(session);

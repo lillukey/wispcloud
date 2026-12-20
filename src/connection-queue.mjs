@@ -145,6 +145,9 @@ export class BoundedByteBudget {
     if (!Number.isSafeInteger(bytes) || bytes < 0) {
       throw new TypeError("bytes must be a non-negative safe integer.");
     }
-    this.used = Math.max(0, this.used - bytes);
+    if (bytes > this.used) {
+      throw new RangeError("Cannot release more bytes than are reserved.");
+    }
+    this.used -= bytes;
   }
 }

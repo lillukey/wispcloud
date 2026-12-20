@@ -87,7 +87,7 @@ const PKT_CONTINUE = 0x03;
 const PKT_CLOSE = 0x04;
 const PKT_INFO = 0x05;
 
-const BUILD_ID = "2026-12-20-wisp-hardening-v2";
+const BUILD_ID = "2026-12-20-wisp-hardening-v3";
 
 const STREAM_TCP = 0x01;
 // Wisp v1 clients may send up to BUFFER_SIZE DATA packets immediately after
@@ -841,7 +841,6 @@ export default {
         };
         pendingConnections.set(streamId, pendingConnection);
         connectingSockets++;
-        let connectingSlotHeld = true;
         let socket: Socket | undefined;
         let entry: StreamEntry | undefined;
 
@@ -854,9 +853,8 @@ export default {
             streamContext,
             connectionController.signal
           );
-          // Release the connection-attempt slot after the outbound handshake.
-          connectingSockets--;
-          connectingSlotHeld = false;
+          // Keep the slot until the initial DATA queue is flushed. This bounds
+          // the number of per-stream pre-connect buffers retained by a session.
           socket = outbound.socket;
           throwIfAborted(connectionController.signal);
 
@@ -1014,7 +1012,7 @@ export default {
           if (pendingConnections.get(streamId) === pendingConnection) {
             pendingConnections.delete(streamId);
           }
-          if (connectingSlotHeld) connectingSockets--;
+          connectingSockets--;
         }
         return;
       }

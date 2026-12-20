@@ -6,7 +6,7 @@
  * timers and can be removed without ever invoking the start callback.
  */
 export class BoundedConnectionQueue {
-  constructor({ maxRunning, maxQueued, timeoutMs, start, onTimeout }) {
+  constructor({ maxRunning, maxQueued, timeoutMs, start, onTimeout, onStartError = () => {} }) {
     if (!Number.isInteger(maxRunning) || maxRunning < 1) {
       throw new TypeError("maxRunning must be a positive integer.");
     }
@@ -25,6 +25,7 @@ export class BoundedConnectionQueue {
     this.timeoutMs = timeoutMs;
     this.start = start;
     this.onTimeout = onTimeout;
+    this.onStartError = onStartError;
     this.queue = [];
     this.running = 0;
     this.closed = false;
@@ -89,8 +90,15 @@ export class BoundedConnectionQueue {
         // Invoke synchronously so the owner can mark the item as connecting
         // before another WebSocket message (such as CLOSE) is dispatched.
         operation = this.start(item.value);
-      } catch {
+      } catch (error) {
+        // A synchronous start failure still owns exactly one running slot.
+        // Release it before notifying the owner, then continue FIFO draining.
         this.running--;
+        try {
+          this.onStartError(item.value, error);
+        } catch {
+          // A reporting/cleanup callback must not stall the queue.
+        }
         continue;
       }
 

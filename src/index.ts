@@ -62,6 +62,7 @@ interface PendingConnection {
   port: number;
   queuedData: Uint8Array[];
   queuedDataBytes: number;
+  inFlightDataBytes: number;
   firstQueuedDataLogged: boolean;
   startedAt: number;
   state: "queued" | "connecting";
@@ -859,16 +860,21 @@ export default {
           let flushedPackets = 0;
           while (pendingConnection.queuedData.length > 0) {
             const payload = pendingConnection.queuedData.shift()!;
-            // Keep bytes reserved while writer.write() is backpressured. A
-            // concurrent CLOSE/timeout can then release this in-flight chunk
-            // together with the remaining queue, without a counter underflow.
-            await writer.write(payload);
+            pendingConnection.queuedDataBytes -= payload.byteLength;
+            pendingConnection.inFlightDataBytes += payload.byteLength;
+            try {
+              // Keep in-flight bytes reserved until the socket write settles.
+              // Cancellation may discard the remaining queue, but must not
+              // free accounting for a chunk still retained by a pending write.
+              await writer.write(payload);
+            } finally {
+              pendingConnection.inFlightDataBytes -= payload.byteLength;
+              releasePendingData(payload.byteLength);
+            }
             if (
               pendingConnections.get(streamId) !== pendingConnection ||
               connectionController.signal.aborted
             ) return;
-            pendingConnection.queuedDataBytes -= payload.byteLength;
-            releasePendingData(payload.byteLength);
             entry.clientToDestinationBytes += payload.byteLength;
             flushedPackets++;
 
@@ -1166,6 +1172,7 @@ export default {
           port,
           queuedData: [],
           queuedDataBytes: 0,
+          inFlightDataBytes: 0,
           firstQueuedDataLogged: false,
           startedAt: Date.now(),
           state: "queued"
@@ -1209,7 +1216,7 @@ export default {
         if (pending) {
           if (
             pending.queuedData.length >= BUFFER_SIZE ||
-            pending.queuedDataBytes + payload.byteLength > MAX_PENDING_DATA_BYTES ||
+            pending.queuedDataBytes + pending.inFlightDataBytes + payload.byteLength > MAX_PENDING_DATA_BYTES ||
             !reservePendingData(payload.byteLength)
           ) {
             logEvent("error", { ...sessionContext, streamId }, "wisp_pending_data_limit_exceeded",
@@ -1218,6 +1225,7 @@ export default {
                 destinationPort: pending.port,
                 queuedPackets: pending.queuedData.length,
                 queuedBytes: pending.queuedDataBytes,
+                inFlightBytes: pending.inFlightDataBytes,
                 incomingBytes: payload.byteLength,
                 maxQueuedPackets: BUFFER_SIZE,
                 maxQueuedBytesPerStream: MAX_PENDING_DATA_BYTES,

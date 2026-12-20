@@ -1,4 +1,4 @@
-import { connect } from "cloudflare:sockets";
+import { connect } from "cloudflare:sockets"; 
 import { BoundedByteBudget, BoundedConnectionQueue, countUniqueStreamIds } from "./connection-queue.mjs";
 
 interface OutboundConnection {

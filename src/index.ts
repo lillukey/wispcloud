@@ -715,11 +715,18 @@ export default {
       }
 
       if (packetType === PKT_CONNECT) {
+        const streamContext: DiagnosticContext = { ...sessionContext, streamId };
         if (
           bytes.byteLength < 8 ||
           streams.has(streamId) ||
           pendingConnections.has(streamId)
         ) {
+          logEvent("warn", streamContext, "wisp_connect_rejected",
+            "[WispCloud] Rejected a malformed or duplicate stream request.", {
+              reason: bytes.byteLength < 8 ? "short_connect_packet"
+                : streams.has(streamId) ? "stream_id_already_active" : "stream_id_already_pending",
+              packetBytes: bytes.byteLength
+            });
           sendClose(streamId, 0x03);
           return;
         }
@@ -727,7 +734,6 @@ export default {
         const streamType = view.getUint8(5);
         const port = view.getUint16(6, true);
         const hostname = decoder.decode(bytes.subarray(8));
-        const streamContext: DiagnosticContext = { ...sessionContext, streamId };
 
         logEvent("info", streamContext, "wisp_connect_requested",
           "[WispCloud] Client requested an outbound stream.", {
@@ -965,6 +971,15 @@ export default {
       }
     });
 
+    server.addEventListener("error", (event: Event) => {
+      logEvent("error", sessionContext, "wisp_session_error",
+        "[WispCloud] WebSocket session reported an error.", {
+          eventType: event.type,
+          activeStreams: streams.size,
+          pendingConnections: pendingConnections.size
+        });
+    });
+
     server.addEventListener("close", (event: CloseEvent) => {
       logEvent("info", sessionContext, "wisp_session_closed",
         "[WispCloud] Wisp WebSocket session closed.", {
@@ -974,7 +989,11 @@ export default {
           activeStreams: streams.size,
           pendingConnections: pendingConnections.size
         });
-      for (const controller of pendingConnections.values()) {
+      for (const [streamId, controller] of pendingConnections) {
+        logEvent("info", { ...sessionContext, streamId }, "wisp_pending_connect_cancelled",
+          "[WispCloud] Pending connection cancelled because the WebSocket session closed.", {
+            reason: "websocket_closed"
+          });
         controller.abort();
       }
       for (const streamId of Array.from(streams.keys())) {

@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { BoundedConnectionQueue } from "../src/connection-queue.mjs";
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+test("limits running setups and starts queued work FIFO", async () => {
+  const started = [];
+  const gates = new Map();
+  const queue = new BoundedConnectionQueue({
+    maxRunning: 6,
+    maxQueued: 20,
+    timeoutMs: 1000,
+    start(id) {
+      started.push(id);
+      const gate = deferred();
+      gates.set(id, gate);
+      return gate.promise;
+    },
+    onTimeout() {}
+  });
+
+  for (let id = 1; id <= 10; id++) assert.equal(queue.enqueue(id), true);
+  assert.deepEqual(started, [1, 2, 3, 4, 5, 6]);
+  assert.equal(queue.runningCount, 6);
+  assert.equal(queue.queuedCount, 4);
+
+  gates.get(3).resolve();
+  await tick();
+  assert.deepEqual(started, [1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(queue.runningCount, 6);
+  assert.equal(queue.queuedCount, 3);
+  queue.close();
+});
+
+test("cancels a queued item without starting it", async () => {
+  const started = [];
+  const first = deferred();
+  const queue = new BoundedConnectionQueue({
+    maxRunning: 1,
+    maxQueued: 4,
+    timeoutMs: 1000,
+    start(id) {
+      started.push(id);
+      return id === "active" ? first.promise : Promise.resolve();
+    },
+    onTimeout() {}
+  });
+
+  queue.enqueue("active");
+  queue.enqueue("cancelled");
+  queue.enqueue("next");
+  assert.equal(queue.cancel("cancelled"), true);
+  assert.equal(queue.queuedCount, 1);
+  first.resolve();
+  await tick();
+  await tick();
+  assert.deepEqual(started, ["active", "next"]);
+  assert.equal(queue.cancel("next"), false);
+  queue.close();
+});
+
+test("rejects work above the queue cap", () => {
+  const first = deferred();
+  const queue = new BoundedConnectionQueue({
+    maxRunning: 1,
+    maxQueued: 2,
+    timeoutMs: 1000,
+    start: () => first.promise,
+    onTimeout() {}
+  });
+
+  assert.equal(queue.enqueue(1), true);
+  assert.equal(queue.enqueue(2), true);
+  assert.equal(queue.enqueue(3), true);
+  assert.equal(queue.enqueue(4), false);
+  assert.equal(queue.queuedCount, 2);
+  queue.close();
+  first.resolve();
+});
+
+test("expires stalled queued work and continues draining", async () => {
+  const first = deferred();
+  const started = [];
+  const expired = [];
+  const queue = new BoundedConnectionQueue({
+    maxRunning: 1,
+    maxQueued: 4,
+    timeoutMs: 15,
+    start(id) {
+      started.push(id);
+      return first.promise;
+    },
+    onTimeout(id) {
+      expired.push(id);
+    }
+  });
+
+  queue.enqueue("active");
+  queue.enqueue("expired");
+  await new Promise(resolve => setTimeout(resolve, 35));
+  assert.deepEqual(expired, ["expired"]);
+  assert.deepEqual(started, ["active"]);
+  assert.equal(queue.queuedCount, 0);
+  first.resolve();
+  await tick();
+  queue.close();
+});
+
+test("clears queued timers and drops waiters when the session closes", async () => {
+  const first = deferred();
+  const started = [];
+  const queue = new BoundedConnectionQueue({
+    maxRunning: 1,
+    maxQueued: 4,
+    timeoutMs: 15,
+    start(id) {
+      started.push(id);
+      return first.promise;
+    },
+    onTimeout(id) {
+      assert.fail("closed queue must not expire " + id);
+    }
+  });
+
+  queue.enqueue("active");
+  queue.enqueue("waiting");
+  queue.close();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(started, ["active"]);
+  assert.equal(queue.queuedCount, 0);
+  assert.equal(queue.enqueue("late"), false);
+  first.resolve();
+});

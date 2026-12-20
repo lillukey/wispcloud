@@ -66,6 +66,8 @@ const PKT_CONTINUE = 0x03;
 const PKT_CLOSE = 0x04;
 const PKT_INFO = 0x05;
 
+const BUILD_ID = "2026-12-20-wisp-early-data-fix";
+
 const STREAM_TCP = 0x01;
 // Wisp v1 clients may send up to BUFFER_SIZE DATA packets immediately after
 // CONNECT, before the outbound socket is ready. Buffer that initial window.
@@ -623,6 +625,17 @@ export default {
       sessionId,
       rayId: request.headers.get("cf-ray") ?? undefined
     };
+
+    const requestPath = new URL(request.url).pathname;
+    if (request.method === "GET" && requestPath === "/healthz") {
+      return Response.json({
+        ok: true,
+        service: "wispcloud",
+        buildId: BUILD_ID
+      }, {
+        headers: { "Cache-Control": "no-store" }
+      });
+    }
 
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       logEvent("warn", sessionContext, "websocket_upgrade_rejected",

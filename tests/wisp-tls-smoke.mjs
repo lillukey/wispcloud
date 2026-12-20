@@ -4,7 +4,7 @@ import { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 
 const WISP_URL = process.env.WISP_URL ?? "wss://wispcloud.lucas0li0825.workers.dev/";
-const EXPECTED_BUILD_ID = process.env.EXPECTED_BUILD_ID ?? "2026-12-20-wisp-hardening-v4";
+const EXPECTED_BUILD_ID = process.env.EXPECTED_BUILD_ID ?? "2026-12-20-wisp-queue-v1";
 const ORIGIN = "https://lillukey.github.io";
 
 function withTimeout(promise, milliseconds, label) {
@@ -320,6 +320,129 @@ async function testHttpsThroughWisp(session, streamId, hostname, path) {
   }
 }
 
+async function testHighConcurrencyBurst(session) {
+  const targets = [
+    { hostname: "cloudflare.com", path: "/" },
+    { hostname: "github.com", path: "/" },
+    { hostname: "cdn.jsdelivr.net", path: "/npm/lodash@4.17.21/package.json" },
+    { hostname: "en.wikipedia.org", path: "/wiki/Main_Page" }
+  ];
+  const totalStreams = 32;
+  const cancelCount = 8;
+
+  function createRequest(streamId, hostname, path) {
+    const tunnel = session.createStream(streamId, hostname);
+    const tlsSocket = tls.connect({
+      socket: tunnel,
+      servername: hostname,
+      rejectUnauthorized: true,
+      ALPNProtocols: ["http/1.1"]
+    });
+
+    const handshake = withTimeout(new Promise((resolve, reject) => {
+      tlsSocket.once("secureConnect", resolve);
+      tlsSocket.once("error", reject);
+    }), 45000, hostname + " burst TLS handshake");
+    // A request intentionally cancelled while queued will reject its handshake.
+    handshake.catch(() => {});
+
+    return {
+      tunnel,
+      tlsSocket,
+      async run() {
+        try {
+          await handshake;
+          if (tunnel.sentBeforeStreamReady < 1) {
+            throw new Error(hostname + " burst request did not exercise early Wisp DATA.");
+          }
+
+          const headersPromise = new Promise((resolve, reject) => {
+            let received = Buffer.alloc(0);
+            const cleanup = () => {
+              tlsSocket.off("error", onError);
+              tlsSocket.off("data", onData);
+            };
+            const onError = error => {
+              cleanup();
+              reject(error);
+            };
+            const onData = chunk => {
+              received = Buffer.concat([received, chunk]);
+              const headerEnd = received.indexOf("\\r\\n\\r\\n");
+              if (headerEnd !== -1) {
+                cleanup();
+                resolve(received.subarray(0, headerEnd).toString("latin1"));
+              } else if (received.length > 128 * 1024) {
+                cleanup();
+                reject(new Error(hostname + " returned oversized burst response headers"));
+              }
+            };
+            tlsSocket.on("error", onError);
+            tlsSocket.on("data", onData);
+          });
+
+          tlsSocket.write(
+            "GET " + path + " HTTP/1.1\\r\\nHost: " + hostname + "\\r\\n" +
+            "User-Agent: WispCloud-Burst-Regression/1.0\\r\\n" +
+            "Accept: */*\\r\\nConnection: close\\r\\n\\r\\n"
+          );
+
+          const headers = await withTimeout(headersPromise, 30000, hostname + " burst HTTP response");
+          const statusLine = headers.split("\\r\\n", 1)[0];
+          const match = statusLine.match(/^HTTP\\/\\d(?:\\.\\d)?\\s+(\\d{3})\\b/);
+          const status = match ? Number(match[1]) : 0;
+          if (status < 200 || status >= 400) {
+            throw new Error(hostname + " burst request returned unexpected status: " + statusLine);
+          }
+
+          return { hostname, statusLine, protocol: tlsSocket.getProtocol() };
+        } finally {
+          if (!tlsSocket.destroyed) tlsSocket.destroy();
+          await waitForClose(tunnel);
+        }
+      },
+      async cancel() {
+        if (!tlsSocket.destroyed) tlsSocket.destroy();
+        if (!tunnel.destroyed) tunnel.destroy();
+        await waitForClose(tunnel);
+      }
+    };
+  }
+
+  const requests = Array.from({ length: totalStreams }, (_, index) => {
+    const target = targets[index % targets.length];
+    return createRequest(100 + index, target.hostname, target.path);
+  });
+
+  // All CONNECT and initial TLS DATA packets are sent before cancellation.
+  // The six setup slots are occupied, so the tail of this burst is queued.
+  await delay(15);
+  const cancelled = requests.slice(-cancelCount);
+  await Promise.all(cancelled.map(request => request.cancel()));
+
+  const survivors = requests.slice(0, -cancelCount);
+  const results = await Promise.all(survivors.map(request => request.run()));
+  const byDomain = new Map();
+  for (const result of results) {
+    byDomain.set(result.hostname, (byDomain.get(result.hostname) ?? 0) + 1);
+  }
+
+  for (const target of targets) {
+    if ((byDomain.get(target.hostname) ?? 0) === 0) {
+      throw new Error("Burst regression did not complete a TLS request for " + target.hostname);
+    }
+  }
+
+  console.log(
+    "PASS burst: " + totalStreams + " simultaneous CONNECTs; " +
+    cancelled.length + " queued cancellations; " + results.length +
+    " TLS + HTTP responses across " + targets.length + " domains"
+  );
+  for (const [hostname, count] of byDomain) {
+    console.log("  " + hostname + ": " + count + " completed");
+  }
+}
+
 await waitForDeployment();
 
 const session = new WispSession();
@@ -335,6 +458,9 @@ try {
     testHttpsThroughWisp(session, 2, "www.cloudflare.com", "/cdn-cgi/trace"),
     testHttpsThroughWisp(session, 3, "github.com", "/")
   ]);
+
+  // Exercise far more concurrent TLS connections than the six-slot setup cap.
+  await testHighConcurrencyBurst(session);
 } finally {
   await session.close();
 }

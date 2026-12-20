@@ -193,3 +193,90 @@ test("enforces per-session byte budgets and releases reservations", () => {
   session.release(8 * 1024 * 1024 + 1);
   assert.equal(session.used, 0);
 });
+
+test("drains a 32-stream burst while queued cancellations never start", async () => {
+  const started = [];
+  const gates = new Map();
+  const queue = new BoundedConnectionQueue({
+    maxRunning: 6,
+    maxQueued: 64,
+    timeoutMs: 1000,
+    start(id) {
+      started.push(id);
+      const gate = deferred();
+      gates.set(id, gate);
+      return gate.promise;
+    },
+    onTimeout() {}
+  });
+
+  for (let id = 0; id < 32; id++) assert.equal(queue.enqueue(id), true);
+  assert.deepEqual(started, [0, 1, 2, 3, 4, 5]);
+  for (let id = 24; id < 32; id++) assert.equal(queue.cancel(id), true);
+  assert.equal(queue.queuedCount, 18);
+
+  const released = new Set();
+  while (queue.queuedCount > 0) {
+    const next = started.find(id => !released.has(id));
+    released.add(next);
+    gates.get(next).resolve();
+    await tick();
+  }
+  for (const id of started) {
+    if (!released.has(id)) gates.get(id).resolve();
+  }
+  await tick();
+  await tick();
+
+  assert.deepEqual(started, Array.from({ length: 24 }, (_, id) => id));
+  assert.equal(queue.runningCount, 0);
+  assert.equal(queue.queuedCount, 0);
+  queue.close();
+});
+
+test("releases the slot and starts the next item after an async setup rejection", async () => {
+  const started = [];
+  const queue = new BoundedConnectionQueue({
+    maxRunning: 1,
+    maxQueued: 2,
+    timeoutMs: 1000,
+    start(id) {
+      started.push(id);
+      if (id === "fails") return Promise.reject(new Error("socket setup failed"));
+      return Promise.resolve();
+    },
+    onTimeout() {}
+  });
+
+  queue.enqueue("fails");
+  queue.enqueue("next");
+  await tick();
+  await tick();
+  assert.deepEqual(started, ["fails", "next"]);
+  assert.equal(queue.runningCount, 0);
+  assert.equal(queue.queuedCount, 0);
+  queue.close();
+});
+
+test("allows immediate work when the waiting queue cap is zero", async () => {
+  const gate = deferred();
+  const started = [];
+  const queue = new BoundedConnectionQueue({
+    maxRunning: 1,
+    maxQueued: 0,
+    timeoutMs: 1000,
+    start(id) {
+      started.push(id);
+      return gate.promise;
+    },
+    onTimeout() {}
+  });
+
+  assert.equal(queue.enqueue("immediate"), true);
+  assert.deepEqual(started, ["immediate"]);
+  assert.equal(queue.enqueue("rejected"), false);
+  gate.resolve();
+  await tick();
+  assert.equal(queue.runningCount, 0);
+  queue.close();
+});

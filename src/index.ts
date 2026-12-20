@@ -62,6 +62,7 @@ interface PendingConnection {
   queuedData: Uint8Array[];
   queuedDataBytes: number;
   firstQueuedDataLogged: boolean;
+  startedAt: number;
 }
 
 interface StreamEntry {
@@ -72,6 +73,7 @@ interface StreamEntry {
   port: number;
   route: "direct" | "socks5";
   startedAt: number;
+  connectedAt: number;
   clientToDestinationBytes: number;
   destinationToClientBytes: number;
   firstClientDataLogged: boolean;
@@ -87,7 +89,7 @@ const PKT_CONTINUE = 0x03;
 const PKT_CLOSE = 0x04;
 const PKT_INFO = 0x05;
 
-const BUILD_ID = "2026-12-20-wisp-hardening-v3";
+const BUILD_ID = "2026-12-20-wisp-hardening-v4";
 
 const STREAM_TCP = 0x01;
 // Wisp v1 clients may send up to BUFFER_SIZE DATA packets immediately after
@@ -728,6 +730,7 @@ export default {
           closeReasonLabel: describeCloseReason(reason),
           closeSource,
           durationMs: closedAt - entry.startedAt,
+          outboundConnectMs: entry.connectedAt - entry.startedAt,
           clientToDestinationBytes: entry.clientToDestinationBytes,
           destinationToClientBytes: entry.destinationToClientBytes,
           firstClientPayloadMs: entry.firstClientDataAt === undefined
@@ -837,7 +840,8 @@ export default {
           port,
           queuedData: [],
           queuedDataBytes: 0,
-          firstQueuedDataLogged: false
+          firstQueuedDataLogged: false,
+          startedAt: Date.now()
         };
         pendingConnections.set(streamId, pendingConnection);
         connectingSockets++;
@@ -866,7 +870,8 @@ export default {
             hostname,
             port,
             route: outbound.route,
-            startedAt: Date.now(),
+            startedAt: pendingConnection.startedAt,
+            connectedAt: Date.now(),
             clientToDestinationBytes: 0,
             destinationToClientBytes: 0,
             firstClientDataLogged: false,
@@ -924,6 +929,8 @@ export default {
               destinationHost: hostname,
               destinationPort: port,
               route: outbound.route,
+              outboundConnectMs: entry.connectedAt - entry.startedAt,
+              initialDataFlushMs: Date.now() - entry.connectedAt,
               bufferedClientPacketsFlushed: flushedPackets
             });
           server.send(makeContinuePacket(streamId, BUFFER_SIZE));
@@ -1059,7 +1066,8 @@ export default {
                 destinationPort: pending.port,
                 firstPacketBytes: payload.byteLength,
                 queuedPackets: pending.queuedData.length,
-                queuedBytes: pending.queuedDataBytes
+                queuedBytes: pending.queuedDataBytes,
+                elapsedMs: Date.now() - pending.startedAt
               });
           }
           return;

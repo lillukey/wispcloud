@@ -8,5 +8,11 @@
     "UPSTREAM_HOST": "104.164.49.38",
     "UPSTREAM_PORT": "7693",
     "ALLOWED_ORIGINS": "https://lillukey.github.io,https://streamjet.lucas0li0825.workers.dev"
+  },
+  "observability": {
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true
+    }
   }
 }

@@ -1151,7 +1151,7 @@ export default {
 
         if (!connectionQueue.enqueue(streamId)) {
           pendingConnections.delete(streamId);
-          pendingConnection.queuedData.length = 0;
+          discardPendingData(pendingConnection);
           pendingConnection.controller.abort(new Error("Outbound connection queue is full."));
           logEvent("warn", streamContext, "wisp_connect_rejected",
             "[WispCloud] Rejected a stream because the outbound connection queue is full.", {
@@ -1204,9 +1204,9 @@ export default {
                 maxQueuedBytesPerIsolate: MAX_PENDING_DATA_BYTES_PER_ISOLATE
               });
             if (pending.state === "queued") connectionQueue.cancel(streamId);
+            if (pending.state === "queued") connectionQueue.cancel(streamId);
             pendingConnections.delete(streamId);
-            pending.queuedData.length = 0;
-            pending.queuedDataBytes = 0;
+            discardPendingData(pending);
             pending.controller.abort(new Error("Pending Wisp DATA buffer limit exceeded."));
             const activeEntry = streams.get(streamId);
             if (activeEntry && !activeEntry.closed) {

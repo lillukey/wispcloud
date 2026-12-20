@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BoundedConnectionQueue, countUniqueStreamIds } from "../src/connection-queue.mjs";
+import { BoundedByteBudget, BoundedConnectionQueue, countUniqueStreamIds } from "../src/connection-queue.mjs";
 
 function deferred() {
   let resolve;
@@ -174,4 +174,22 @@ test("releases a slot and continues after a synchronous start error", async () =
   await tick();
   assert.equal(queue.runningCount, 0);
   queue.close();
+});
+
+test("enforces per-session byte budgets and releases reservations", () => {
+  const session = new BoundedByteBudget(8 * 1024 * 1024);
+  const isolate = new BoundedByteBudget(16 * 1024 * 1024);
+
+  assert.equal(session.tryReserve(6 * 1024 * 1024), true);
+  assert.equal(isolate.tryReserve(6 * 1024 * 1024), true);
+  assert.equal(session.tryReserve(3 * 1024 * 1024), false);
+  assert.equal(isolate.tryReserve(11 * 1024 * 1024), false);
+
+  session.release(6 * 1024 * 1024);
+  isolate.release(6 * 1024 * 1024);
+  assert.equal(session.used, 0);
+  assert.equal(isolate.used, 0);
+  assert.equal(session.tryReserve(8 * 1024 * 1024), true);
+  session.release(8 * 1024 * 1024 + 1);
+  assert.equal(session.used, 0);
 });

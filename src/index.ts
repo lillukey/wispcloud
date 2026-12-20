@@ -164,16 +164,40 @@ async function negotiateSocks5(
       throw new Error(`SOCKS5 upstream selected unsupported method 0x${methodReply[1].toString(16)}.`);
     }
 
-    const hostBytes = encoder.encode(hostname);
-    if (hostBytes.byteLength < 1 || hostBytes.byteLength > 255) {
-      throw new Error("SOCKS5 destination hostname must encode to 1–255 bytes.");
-    }
+    // Use SOCKS5's native address types for IP literals. Sending an IP as a
+    // domain (ATYP=0x03) can make the upstream perform an unnecessary DNS lookup.
+    const ipv4 = parseIPv4(hostname);
+    const ipv6 = ipv4 === null ? parseIPv6(hostname) : null;
+    let connectFrame: Uint8Array;
 
-    const connectFrame = new Uint8Array(7 + hostBytes.byteLength);
-    connectFrame.set([0x05, 0x01, 0x00, 0x03, hostBytes.byteLength], 0);
-    connectFrame.set(hostBytes, 5);
-    connectFrame[5 + hostBytes.byteLength] = (port >> 8) & 0xff;
-    connectFrame[6 + hostBytes.byteLength] = port & 0xff;
+    if (ipv4 !== null) {
+      connectFrame = new Uint8Array(10);
+      connectFrame.set([0x05, 0x01, 0x00, 0x01], 0);
+      connectFrame[4] = (ipv4 >>> 24) & 0xff;
+      connectFrame[5] = (ipv4 >>> 16) & 0xff;
+      connectFrame[6] = (ipv4 >>> 8) & 0xff;
+      connectFrame[7] = ipv4 & 0xff;
+      connectFrame[8] = (port >> 8) & 0xff;
+      connectFrame[9] = port & 0xff;
+    } else if (ipv6 !== null) {
+      connectFrame = new Uint8Array(22);
+      connectFrame.set([0x05, 0x01, 0x00, 0x04], 0);
+      for (let i = 0; i < 16; i++) {
+        connectFrame[4 + i] = Number((ipv6 >> BigInt((15 - i) * 8)) & 0xffn);
+      }
+      connectFrame[20] = (port >> 8) & 0xff;
+      connectFrame[21] = port & 0xff;
+    } else {
+      const hostBytes = encoder.encode(hostname);
+      if (hostBytes.byteLength < 1 || hostBytes.byteLength > 255) {
+        throw new Error("SOCKS5 destination hostname must encode to 1–255 bytes.");
+      }
+      connectFrame = new Uint8Array(7 + hostBytes.byteLength);
+      connectFrame.set([0x05, 0x01, 0x00, 0x03, hostBytes.byteLength], 0);
+      connectFrame.set(hostBytes, 5);
+      connectFrame[5 + hostBytes.byteLength] = (port >> 8) & 0xff;
+      connectFrame[6 + hostBytes.byteLength] = port & 0xff;
+    }
     await writer.write(connectFrame);
 
     // Read only the fixed reply header, then exactly the address and port

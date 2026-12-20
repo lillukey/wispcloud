@@ -36,5 +36,5 @@ jobs:
       - name: Test HTTPS through WispCloud SOCKS5 tunnel
         env:
           WISP_URL: wss://wispcloud.lucas0li0825.workers.dev/
-          EXPECTED_BUILD_ID: 2026-12-20-wisp-hardening-v2
+          EXPECTED_BUILD_ID: 2026-12-20-wisp-hardening-v3
         run: node tests/wisp-tls-smoke.mjs

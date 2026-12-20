@@ -1005,7 +1005,6 @@ export default {
       if (!pending || pending.state !== "queued") return;
 
       pendingConnections.delete(streamId);
-      clearPendingSetupDeadline(pending);
       discardPendingData(pending);
       pending.controller.abort(new Error("Outbound connection queue timed out."));
 
@@ -1236,7 +1235,6 @@ export default {
               });
             if (pending.state === "queued") connectionQueue.cancel(streamId);
             pendingConnections.delete(streamId);
-            clearPendingSetupDeadline(pending);
             discardPendingData(pending);
             pending.controller.abort(new Error("Pending Wisp DATA buffer limit exceeded."));
             const activeEntry = streams.get(streamId);
@@ -1312,7 +1310,6 @@ export default {
               bufferedBytesDiscarded: pending.queuedDataBytes
             });
           pendingConnections.delete(streamId);
-          clearPendingSetupDeadline(pending);
           discardPendingData(pending);
           pending.controller.abort();
         }
@@ -1349,7 +1346,6 @@ export default {
       connectionQueue.close();
       for (const [streamId, pending] of Array.from(pendingConnections.entries())) {
         pendingConnections.delete(streamId);
-        clearPendingSetupDeadline(pending);
         discardPendingData(pending);
         logEvent("info", { ...sessionContext, streamId }, "wisp_pending_connect_cancelled",
           "[WispCloud] Pending connection cancelled because the WebSocket session closed.", {

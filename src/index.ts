@@ -235,7 +235,9 @@ async function negotiateSocks5(
         throw new Error("SOCKS5 upstream returned an unknown address type.");
     }
 
-    console.info("[WispCloud] SOCKS5 CONNECT accepted.", {
+    console.info({
+      event: "socks5_connect_accepted",
+      message: "[WispCloud] SOCKS5 CONNECT accepted.",
       destinationHost: hostname,
       destinationPort: port,
       replyCode: replyHeader[1]
@@ -484,7 +486,9 @@ async function createOutboundSocket(
     const outbound = await connectDirect(
       hostname, port, createAttemptSignal(signal)
     );
-    console.info("[WispCloud] Direct TCP connection established.", {
+    console.info({
+      event: "direct_tcp_connected",
+      message: "[WispCloud] Direct TCP connection established.",
       destinationHost: hostname,
       destinationPort: port
     });
@@ -495,7 +499,9 @@ async function createOutboundSocket(
 
   if (signal?.aborted) throw directError;
 
-  console.warn("[WispCloud] Direct TCP failed; attempting SOCKS5 fallback.", {
+  console.warn({
+    event: "direct_tcp_failed_socks5_fallback_started",
+    message: "[WispCloud] Direct TCP failed; attempting SOCKS5 fallback.",
     destinationHost: hostname,
     destinationPort: port,
     error: describeConnectionError(directError)
@@ -505,7 +511,9 @@ async function createOutboundSocket(
     const outbound = await connectViaSocks5(
       hostname, port, env, createAttemptSignal(signal)
     );
-    console.info("[WispCloud] SOCKS5 fallback connected successfully.", {
+    console.info({
+      event: "socks5_fallback_connected",
+      message: "[WispCloud] SOCKS5 fallback connected successfully.",
       destinationHost: hostname,
       destinationPort: port,
       upstreamConfigured: Boolean(String(env.UPSTREAM_HOST ?? "").trim()),
@@ -514,7 +522,9 @@ async function createOutboundSocket(
     return outbound;
   } catch (fallbackError) {
     if (signal?.aborted) throw fallbackError;
-    console.error("[WispCloud] Both direct TCP and SOCKS5 failed.", {
+    console.error({
+      event: "direct_and_socks5_failed",
+      message: "[WispCloud] Both direct TCP and SOCKS5 failed.",
       destinationHost: hostname,
       destinationPort: port,
       directError: describeConnectionError(directError),
@@ -609,7 +619,9 @@ export default {
       entry.closed = true;
       streams.delete(streamId);
 
-      console.info("[WispCloud] Stream closed.", {
+      console.info({
+        event: "wisp_stream_closed",
+        message: "[WispCloud] Stream closed.",
         streamId,
         destinationHost: entry.hostname,
         destinationPort: entry.port,
@@ -715,7 +727,9 @@ export default {
           // The client may close the stream while its handshake is pending.
           if (entry.closed || streams.get(streamId) !== entry) return;
 
-          console.info("[WispCloud] Outbound stream ready.", {
+          console.info({
+            event: "outbound_stream_ready",
+            message: "[WispCloud] Outbound stream ready.",
             streamId,
             destinationHost: hostname,
             destinationPort: port,
@@ -735,7 +749,9 @@ export default {
                 if (value && value.byteLength > 0) {
                   if (!entry!.firstDestinationDataLogged) {
                     entry!.firstDestinationDataLogged = true;
-                    console.info("[WispCloud] First destination response received.", {
+                    console.info({
+                      event: "first_destination_response",
+                      message: "[WispCloud] First destination response received.",
                       streamId,
                       destinationHost: entry!.hostname,
                       destinationPort: entry!.port,
@@ -748,7 +764,9 @@ export default {
                 }
               }
               if (!entry!.closed) {
-                console.info("[WispCloud] Destination TCP stream ended.", {
+                console.info({
+                  event: "destination_tcp_stream_ended",
+                  message: "[WispCloud] Destination TCP stream ended.",
                   streamId,
                   destinationHost: entry!.hostname,
                   destinationPort: entry!.port,
@@ -757,7 +775,9 @@ export default {
                 closeStream(streamId, 0x02);
               }
             } catch (error) {
-              console.error("[WispCloud] Error reading from destination or sending data to Wisp client.", {
+              console.error({
+                event: "destination_read_or_wisp_send_error",
+                message: "[WispCloud] Error reading from destination or sending data to Wisp client.",
                 streamId,
                 destinationHost: entry!.hostname,
                 destinationPort: entry!.port,
@@ -771,7 +791,9 @@ export default {
           })();
         } catch (error) {
           if (!connectionController.signal.aborted) {
-            console.error("[WispCloud] Outbound stream setup failed.", {
+            console.error({
+              event: "outbound_stream_setup_failed",
+              message: "[WispCloud] Outbound stream setup failed.",
               streamId,
               destinationHost: hostname,
               destinationPort: port,
@@ -806,7 +828,9 @@ export default {
           entry.clientToDestinationBytes += payload.byteLength;
           if (!entry.firstClientDataLogged && payload.byteLength > 0) {
             entry.firstClientDataLogged = true;
-            console.info("[WispCloud] First client payload forwarded to destination.", {
+            console.info({
+              event: "first_client_payload_forwarded",
+              message: "[WispCloud] First client payload forwarded to destination.",
               streamId,
               destinationHost: entry.hostname,
               destinationPort: entry.port,
@@ -818,7 +842,9 @@ export default {
             server.send(makeContinuePacket(streamId, BUFFER_SIZE));
           }
         } catch (error) {
-          console.error("[WispCloud] Error writing client payload to destination.", {
+          console.error({
+            event: "client_payload_write_error",
+            message: "[WispCloud] Error writing client payload to destination.",
             streamId,
             destinationHost: entry.hostname,
             destinationPort: entry.port,

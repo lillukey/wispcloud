@@ -464,8 +464,10 @@ async function testHighConcurrencyBurst(session) {
     { hostname: "example.com", path: "/" },
     { hostname: "en.wikipedia.org", path: "/wiki/Main_Page" }
   ];
-  const totalStreams = 32;
-  const cancelCount = 8;
+  // Keep this networked burst below the 42-connect per-session rotation
+  // ceiling even when each non-SOCKS5-first destination needs two attempts.
+  const totalStreams = 16;
+  const cancelCount = 4;
 
   function createRequest(streamId, hostname, path) {
     const tunnel = session.createStream(streamId, hostname);

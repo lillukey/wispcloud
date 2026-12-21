@@ -1,13 +1,35 @@
 import WebSocket from "ws";
 import tls from "node:tls";
+import assert from "node:assert/strict";
+import {
+  MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION,
+  createConnectAttemptBudget,
+  parseSocks5FirstDomains,
+  shouldUseSocks5First
+} from "../src/subrequest-budget.mjs";
 import http2 from "node:http2";
 import { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 
 const WISP_URL = process.env.WISP_URL ?? "wss://wispcloud.lucas0li0825.workers.dev/";
-const EXPECTED_BUILD_ID = process.env.EXPECTED_BUILD_ID ?? "2026-12-20-wisp-queue-v2";
+const EXPECTED_BUILD_ID = process.env.EXPECTED_BUILD_ID ?? "2026-12-20-wisp-subrequest-rotation-v1";
 const ORIGIN = "https://lillukey.github.io";
 const MAX_DATA_FRAME_PAYLOAD = 256;
+
+function verifySubrequestBudgetAndSocks5FirstRouting() {
+  const domains = parseSocks5FirstDomains("");
+  assert.equal(MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION, 42);
+  assert.equal(shouldUseSocks5First("cdn.discordapp.com", domains), true);
+  assert.equal(shouldUseSocks5First("mystery-game-tile.poki.io", domains), true);
+  assert.equal(shouldUseSocks5First("www.poki.com", domains), true);
+  assert.equal(shouldUseSocks5First("www.github.com", domains), false);
+
+  const budget = createConnectAttemptBudget();
+  for (let attempt = 0; attempt < 42; attempt++) assert.equal(budget.tryConsume(), true);
+  assert.equal(budget.attempts, 42);
+  assert.equal(budget.tryConsume(), false);
+  console.log("PASS per-session 42-connect ceiling and SOCKS5-first suffix routing");
+}
 
 function withTimeout(promise, milliseconds, label) {
   let timer;
@@ -353,6 +375,34 @@ async function testHttpsThroughWisp(session, streamId, hostname, path) {
   }
 }
 
+async function testTlsHandshakeOnlyThroughWisp(session, streamId, hostname) {
+  const tunnel = session.createStream(streamId, hostname);
+  let tlsSocket;
+
+  try {
+    tlsSocket = tls.connect({
+      socket: tunnel,
+      servername: hostname,
+      rejectUnauthorized: true,
+      ALPNProtocols: ["http/1.1"]
+    });
+    await withTimeout(new Promise((resolve, reject) => {
+      tlsSocket.once("secureConnect", resolve);
+      tlsSocket.once("error", reject);
+    }), 20000, hostname + " SOCKS5-first TLS handshake");
+
+    if (tunnel.sentBeforeStreamReady < 1) {
+      throw new Error(hostname + " did not exercise early DATA buffering.");
+    }
+    console.log("PASS SOCKS5-first TLS handshake: " + hostname +
+      "; TLS " + tlsSocket.getProtocol() +
+      "; early DATA packets " + tunnel.sentBeforeStreamReady);
+  } finally {
+    if (tlsSocket && !tlsSocket.destroyed) tlsSocket.destroy();
+    await waitForClose(tunnel);
+  }
+}
+
 async function testHttp2ThroughWisp(session, streamId, hostname, path) {
   const tunnel = session.createStream(streamId, hostname);
   const tlsSocket = tls.connect({
@@ -411,7 +461,7 @@ async function testHighConcurrencyBurst(session) {
   const targets = [
     { hostname: "cloudflare.com", path: "/" },
     { hostname: "github.com", path: "/" },
-    { hostname: "cdn.jsdelivr.net", path: "/npm/lodash@4.17.21/package.json" },
+    { hostname: "example.com", path: "/" },
     { hostname: "en.wikipedia.org", path: "/wiki/Main_Page" }
   ];
   const totalStreams = 32;
@@ -536,6 +586,8 @@ async function testHighConcurrencyBurst(session) {
   }
 }
 
+verifySubrequestBudgetAndSocks5FirstRouting();
+
 await waitForDeployment();
 
 const session = new WispSession();
@@ -554,6 +606,13 @@ try {
 
   // Verify SNI and ALPN negotiation through a real HTTP/2 request.
   await testHttp2ThroughWisp(session, 4, "cloudflare.com", "/");
+
+  // These destinations match the default SOCKS5-first suffixes and should use
+  // one outbound connect() call rather than a rejected direct attempt + SOCKS5.
+  await Promise.all([
+    testTlsHandshakeOnlyThroughWisp(session, 5, "cdn.discordapp.com"),
+    testTlsHandshakeOnlyThroughWisp(session, 6, "www.poki.com")
+  ]);
 
   // Exercise far more concurrent TLS connections than the six-slot setup cap.
   await testHighConcurrencyBurst(session);

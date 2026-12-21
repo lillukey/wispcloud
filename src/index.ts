@@ -561,8 +561,8 @@ async function connectViaSocks5(
 }
 
 /**
- * Try a direct Worker TCP connection first. If it fails, use the configured
- * SOCKS5 upstream. No DNS classification or destination-IP lookup is used.
+ * Use SOCKS5 first for known Cloudflare-edge CDN suffixes; otherwise
+ * attempt direct TCP and fall back to the configured SOCKS5 upstream.
  */
 async function createOutboundSocket(
   hostname: string,

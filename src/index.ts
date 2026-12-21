@@ -1,5 +1,13 @@
 import { connect } from "cloudflare:sockets"; 
 import { BoundedByteBudget, BoundedConnectionQueue, countUniqueStreamIds } from "./connection-queue.mjs";
+import {
+  MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION,
+  createConnectAttemptBudget,
+  isSubrequestBudgetExceededError,
+  isTooManySubrequestsError,
+  parseSocks5FirstDomains,
+  shouldUseSocks5First
+} from "./subrequest-budget.mjs";
 
 interface OutboundConnection {
   socket: Socket;
@@ -96,7 +104,7 @@ const PKT_CONTINUE = 0x03;
 const PKT_CLOSE = 0x04;
 const PKT_INFO = 0x05;
 
-const BUILD_ID = "2026-12-20-wisp-queue-v2";
+const BUILD_ID = "2026-12-20-wisp-subrequest-rotation-v1";
 
 const STREAM_TCP = 0x01;
 // Wisp v1 clients may send up to BUFFER_SIZE DATA packets immediately after
@@ -113,6 +121,7 @@ interface Env {
   UPSTREAM_PORT?: string | number;
   UPSTREAM_USER?: string;
   UPSTREAM_PASS?: string;
+  SOCKS5_FIRST_DOMAINS?: string;
   ALLOWED_ORIGINS?: string;
 }
 
@@ -370,12 +379,15 @@ async function negotiateSocks5(
   return { socket, readable, route: "socks5" };
 }
 
-// Direct TCP is attempted first; SOCKS5 is used if the direct connection fails.
-const OUTBOUND_CONNECT_TIMEOUT_MS = 3_500;
-function createAttemptSignal(parent?: AbortSignal): AbortSignal {
-  const timeoutSignal = AbortSignal.timeout(OUTBOUND_CONNECT_TIMEOUT_MS);
+// Keep both attempts inside the unchanged 15-second stream setup deadline.
+const DIRECT_TCP_CONNECT_TIMEOUT_MS = 2_500;
+const SOCKS5_CONNECT_TIMEOUT_MS = 10_000;
+function createAttemptSignal(parent: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
   return parent ? AbortSignal.any([parent, timeoutSignal]) : timeoutSignal;
 }
+
+type OutboundConnect = (hostname: string, port: number, route: "direct" | "socks5") => Socket;
 
 function parseIPv4(value: string): number | null {
   const octets = value.split(".");
@@ -475,7 +487,8 @@ function throwIfAborted(signal?: AbortSignal): void {
 async function connectDirect(
   hostname: string,
   port: number,
-  signal?: AbortSignal
+  signal: AbortSignal | undefined,
+  connectOutbound: OutboundConnect
 ): Promise<OutboundConnection> {
   let socket: Socket | undefined;
   const closeOnAbort = () => {
@@ -485,7 +498,7 @@ async function connectDirect(
   signal?.addEventListener("abort", closeOnAbort, { once: true });
   try {
     throwIfAborted(signal);
-    socket = connect({ hostname, port });
+    socket = connectOutbound(hostname, port, "direct");
     throwIfAborted(signal);
     await socket.opened;
     throwIfAborted(signal);
@@ -503,7 +516,8 @@ async function connectViaSocks5(
   port: number,
   env: Env,
   diagnostic: DiagnosticContext,
-  signal?: AbortSignal
+  signal: AbortSignal | undefined,
+  connectOutbound: OutboundConnect
 ): Promise<OutboundConnection> {
   const upstreamHost = String(env.UPSTREAM_HOST ?? "").trim();
   if (!upstreamHost) {
@@ -528,9 +542,7 @@ async function connectViaSocks5(
   signal?.addEventListener("abort", closeOnAbort, { once: true });
   try {
     throwIfAborted(signal);
-    upstreamSocket = connect(
-      { hostname: upstreamHost, port: upstreamPort }
-    );
+    upstreamSocket = connectOutbound(upstreamHost, upstreamPort, "socks5");
     throwIfAborted(signal);
     await upstreamSocket.opened;
     throwIfAborted(signal);
@@ -557,13 +569,47 @@ async function createOutboundSocket(
   port: number,
   env: Env,
   diagnostic: DiagnosticContext,
+  connectOutbound: OutboundConnect,
+  socks5FirstDomains: string[],
   signal?: AbortSignal
 ): Promise<OutboundConnection> {
+  if (shouldUseSocks5First(hostname, socks5FirstDomains)) {
+    logEvent("info", diagnostic, "socks5_first_route_selected",
+      "[WispCloud] Destination matched SOCKS5-first domain routing.", {
+        destinationHost: hostname,
+        destinationPort: port,
+        configuredSuffixMatch: true
+      });
+    try {
+      const outbound = await connectViaSocks5(
+        hostname, port, env, diagnostic,
+        createAttemptSignal(signal, SOCKS5_CONNECT_TIMEOUT_MS),
+        connectOutbound
+      );
+      logEvent("info", diagnostic, "socks5_first_connected",
+        "[WispCloud] SOCKS5-first connection established.", {
+          destinationHost: hostname,
+          destinationPort: port
+        });
+      return outbound;
+    } catch (error) {
+      logEvent("error", diagnostic, "socks5_first_connect_failed",
+        "[WispCloud] SOCKS5-first connection failed without attempting direct TCP.", {
+          destinationHost: hostname,
+          destinationPort: port,
+          error: describeConnectionError(error)
+        });
+      throw error;
+    }
+  }
+
   let directError: unknown;
 
   try {
     const outbound = await connectDirect(
-      hostname, port, createAttemptSignal(signal)
+      hostname, port,
+      createAttemptSignal(signal, DIRECT_TCP_CONNECT_TIMEOUT_MS),
+      connectOutbound
     );
     logEvent("info", diagnostic, "direct_tcp_connected",
       "[WispCloud] Direct TCP connection established.", {
@@ -575,6 +621,9 @@ async function createOutboundSocket(
     directError = error;
   }
 
+  if (isTooManySubrequestsError(directError) || isSubrequestBudgetExceededError(directError)) {
+    throw directError;
+  }
   if (signal?.aborted) throw directError;
 
   logEvent("warn", diagnostic, "direct_tcp_failed_socks5_fallback_started",
@@ -586,7 +635,9 @@ async function createOutboundSocket(
 
   try {
     const outbound = await connectViaSocks5(
-      hostname, port, env, diagnostic, createAttemptSignal(signal)
+      hostname, port, env, diagnostic,
+      createAttemptSignal(signal, SOCKS5_CONNECT_TIMEOUT_MS),
+      connectOutbound
     );
     logEvent("info", diagnostic, "socks5_fallback_connected",
       "[WispCloud] SOCKS5 fallback connected successfully.", {
@@ -597,6 +648,9 @@ async function createOutboundSocket(
       });
     return outbound;
   } catch (fallbackError) {
+    if (isTooManySubrequestsError(fallbackError) || isSubrequestBudgetExceededError(fallbackError)) {
+      throw fallbackError;
+    }
     if (signal?.aborted) throw fallbackError;
     logEvent("error", diagnostic, "direct_and_socks5_failed",
       "[WispCloud] Both direct TCP and SOCKS5 failed.", {
@@ -714,6 +768,10 @@ export default {
 
     const streams = new Map<number, StreamEntry>();
     const pendingConnections = new Map<number, PendingConnection>();
+    const outboundConnectBudget = createConnectAttemptBudget(MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION);
+    const socks5FirstDomains = parseSocks5FirstDomains(env.SOCKS5_FIRST_DOMAINS);
+    let rotationRequested = false;
+    let rotationCloseStarted = false;
     const decoder = new TextDecoder();
     const pendingDataBudgetPerSession = new BoundedByteBudget(
       MAX_PENDING_DATA_BYTES_PER_SESSION
@@ -797,6 +855,7 @@ export default {
       try { void entry.socket.close().catch(() => {}); } catch {}
 
       if (notifyClient) sendClose(streamId, reason);
+      maybeCloseForRotation();
     };
 
     async function startConnection(
@@ -817,6 +876,8 @@ export default {
             port,
             env,
             streamContext,
+            connectOutbound,
+            socks5FirstDomains,
             connectionController.signal
           );
           // Keep the setup slot until initial DATA is flushed so handoff only
@@ -976,6 +1037,9 @@ export default {
             }
           })();
         } catch (error) {
+          if (isTooManySubrequestsError(error) || isSubrequestBudgetExceededError(error)) {
+            requestSessionRotation("runtime_or_local_subrequest_limit");
+          }
           if (!connectionController.signal.aborted) {
             logEvent("error", streamContext, "outbound_stream_setup_failed",
               "[WispCloud] Outbound stream setup failed.", {
@@ -1088,6 +1152,102 @@ export default {
       }
     });
 
+    function maybeCloseForRotation(): void {
+      if (
+        !rotationRequested ||
+        rotationCloseStarted ||
+        pendingConnections.size > 0 ||
+        streams.size > 0
+      ) return;
+
+      rotationCloseStarted = true;
+      logEvent("info", sessionContext, "wisp_session_rotation_drained",
+        "[WispCloud] Active streams drained; closing the Wisp session for rotation.", {
+          connectAttempts: outboundConnectBudget.attempts,
+          connectAttemptLimit: MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION
+        });
+      if (server.readyState === WebSocket.OPEN) {
+        try {
+          server.close(1012, "Wisp session rotation");
+        } catch (error) {
+          logEvent("warn", sessionContext, "wisp_session_rotation_close_failed",
+            "[WispCloud] Could not send the graceful session-rotation close.", {
+              error: describeConnectionError(error)
+            });
+        }
+      }
+    }
+
+    function requestSessionRotation(reason: string): void {
+      if (!rotationRequested) {
+        rotationRequested = true;
+        logEvent("warn", sessionContext, "wisp_session_rotation_requested",
+          "[WispCloud] Outbound connect budget reached; draining this Wisp session.", {
+            reason,
+            connectAttempts: outboundConnectBudget.attempts,
+            connectAttemptLimit: MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION,
+            activeStreams: streams.size,
+            pendingConnections: pendingConnections.size,
+            connectingSockets: connectionQueue.runningCount,
+            queuedConnections: connectionQueue.queuedCount
+          });
+
+        // Stop queued work first, then explicitly close/abort every setup that
+        // had already been admitted. Established streams remain alive to drain.
+        connectionQueue.close();
+        const rotationError = new Error("Wisp session is rotating after its outbound connect budget was reached.");
+        for (const [streamId, pending] of Array.from(pendingConnections.entries())) {
+          pendingConnections.delete(streamId);
+          clearPendingSetupDeadline(pending);
+          const bufferedPackets = pending.queuedData.length;
+          const bufferedBytes = pending.queuedDataBytes;
+          discardPendingData(pending);
+          pending.controller.abort(rotationError);
+
+          const entry = streams.get(streamId);
+          if (entry && !entry.closed) {
+            closeStream(streamId, CLOSE_REASON.CONNECTION_THROTTLED, true, "session_rotation_pending_setup");
+          } else {
+            sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
+          }
+          logEvent("info", { ...sessionContext, streamId }, "wisp_pending_connect_rejected_for_rotation",
+            "[WispCloud] Pending setup was rejected while rotating the Wisp session.", {
+              bufferedPacketsDiscarded: bufferedPackets,
+              bufferedBytesDiscarded: bufferedBytes
+            });
+        }
+      }
+      maybeCloseForRotation();
+    }
+
+    const connectOutbound: OutboundConnect = (hostname, port, route) => {
+      if (rotationRequested || !outboundConnectBudget.tryConsume()) {
+        requestSessionRotation("outbound_connect_budget_exhausted");
+        const error = new Error("Wisp outbound connect-attempt budget exhausted.");
+        error.name = "SubrequestBudgetExceededError";
+        throw error;
+      }
+
+      const attemptNumber = outboundConnectBudget.attempts;
+      logEvent("info", sessionContext, "wisp_outbound_connect_attempt",
+        "[WispCloud] Starting a tracked outbound connect() attempt.", {
+          destinationHost: hostname,
+          destinationPort: port,
+          route,
+          attemptNumber,
+          connectAttemptLimit: MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION
+        });
+
+      try {
+        return connect({ hostname, port });
+      } catch (error) {
+        if (isTooManySubrequestsError(error)) {
+          requestSessionRotation("runtime_too_many_subrequests");
+        }
+        throw error;
+      }
+    };
+
     server.addEventListener("message", async (event: MessageEvent) => {
       if (!(event.data instanceof ArrayBuffer)) return;
       const bytes = new Uint8Array(event.data);
@@ -1144,6 +1304,13 @@ export default {
               destinationPort: port
             });
           sendClose(streamId, CLOSE_REASON.INVALID_INFO);
+          return;
+        }
+
+        if (rotationRequested || outboundConnectBudget.isExhausted()) {
+          sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
+          if (!rotationRequested) requestSessionRotation("connect_budget_reached_on_new_stream");
+          else maybeCloseForRotation();
           return;
         }
 

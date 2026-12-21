@@ -7,7 +7,7 @@
   "vars": {
     "UPSTREAM_HOST": "104.164.49.38",
     "UPSTREAM_PORT": "7693",
-    "https://lillukey.github.io/streamjet,https://streamjet.lucas0li0825.workers.dev,https://streamjet-preview.lucas0li0825.workers.dev"
+    "ALLOWED_ORIGINS": "https://lillukey.github.io/streamjet,https://streamjet.lucas0li0825.workers.dev,https://streamjet-preview.lucas0li0825.workers.dev"
   },
   "observability": {
     "logs": {

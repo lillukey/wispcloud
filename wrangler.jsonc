@@ -7,6 +7,7 @@
   "vars": {
     "UPSTREAM_HOST": "104.164.49.38",
     "UPSTREAM_PORT": "7693",
+    "SOCKS5_FIRST_DOMAINS": ".poki.io,.poki.com,.discordapp.com,.discordapp.net,.website-files.com,.pinimg.com",
     "ALLOWED_ORIGINS": "https://lillukey.github.io,https://streamjet.lucas0li0825.workers.dev"
   },
   "observability": {

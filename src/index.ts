@@ -1062,6 +1062,7 @@ export default {
             pendingConnections.delete(streamId);
           }
           discardPendingData(pendingConnection);
+          maybeCloseForRotation();
         }
     }
 
@@ -1080,6 +1081,7 @@ export default {
           queueTimeoutMs: CONNECT_QUEUE_TIMEOUT_MS
         });
       sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
+      maybeCloseForRotation();
     }
 
     const connectionQueue = new BoundedConnectionQueue<number>({
@@ -1149,6 +1151,7 @@ export default {
             error: describeConnectionError(error)
           });
         sendClose(streamId, CLOSE_REASON.NETWORK_ERROR);
+        maybeCloseForRotation();
       }
     });
 

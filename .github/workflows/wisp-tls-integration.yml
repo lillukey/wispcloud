@@ -8,7 +8,6 @@ on:
       - "tests/**"
       - "wrangler.jsonc"
       - ".github/workflows/wisp-tls-integration.yml"
-      - "wrangler.jsonc"
   workflow_dispatch:
 
 permissions:
@@ -47,7 +46,7 @@ jobs:
       # Main-branch live tests target production (or WISP_LIVE_URL) and wait
       # for the exact source build ID before opening a Wisp session.
       - name: Test TLS and multi-domain burst through Wisp
-        if: ${{ github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/fix' && vars.WISP_FIX_PREVIEW_URL != '') }}
+        if: ${{ github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/heads/fix') && vars.WISP_FIX_PREVIEW_URL != '') }}
         env:
           WISP_URL: ${{ github.ref == 'refs/heads/main' && (vars.WISP_LIVE_URL || 'wss://wispcloud.lucas0li0825.workers.dev/') || vars.WISP_FIX_PREVIEW_URL }}
           EXPECTED_BUILD_ID: ${{ github.ref == 'refs/heads/main' && (vars.WISP_LIVE_BUILD_ID || '2026-12-20-wisp-subrequest-rotation-v1') || (vars.WISP_FIX_PREVIEW_BUILD_ID || '2026-12-20-wisp-subrequest-rotation-v1') }}

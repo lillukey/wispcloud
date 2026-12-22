@@ -7,6 +7,20 @@ import { isTooManySubrequestsError } from "./subrequest-budget.mjs";
  * timers and prevents further starts; only entries still marked "queued" are
  * aborted. Entries already marked "connecting" retain their setup deadline and
  * remain in pendingConnections until setup/initial DATA flushing completes.
+ *
+ * @param {{
+ *   connectionQueue: {close: () => void, runningCount: number, queuedCount: number},
+ *   pendingConnections: Map<number, any>,
+ *   streams: Map<number, any>,
+ *   clearPendingSetupDeadline: (pending: any) => void,
+ *   discardPendingData: (pending: any) => void,
+ *   sendClose: (streamId: number, reason: number) => void,
+ *   throttledCloseReason: number,
+ *   closeWebSocket: (code: number, reason: string) => void,
+ *   onRequested?: (details: {reason: string, activeStreams: number, pendingConnections: number, connectingSockets: number, queuedConnections: number}) => void,
+ *   onQueuedRejected?: (details: {streamId: number, bufferedPackets: number, bufferedBytes: number}) => void,
+ *   onDrained?: (details: {pendingConnections: number, activeStreams: number}) => void
+ * }} options
  */
 export function createSessionRotationDrain({
   connectionQueue,
@@ -36,7 +50,6 @@ export function createSessionRotationDrain({
 
     rotationCloseStarted = true;
     onDrained({
-      connectAttempts: undefined,
       pendingConnections: pendingConnections.size,
       activeStreams: streams.size
     });
@@ -92,6 +105,14 @@ export function createSessionRotationDrain({
  * Wrap the Worker connect() primitive with a synchronous per-session budget.
  * The 42nd attempt is allowed, then rotation starts immediately. Since the
  * caller's PendingConnection is already "connecting", it is left to drain.
+ *
+ * @param {{
+ *   budget: {attempts: number, tryConsume: () => boolean, isExhausted: () => boolean},
+ *   isRotationRequested: () => boolean,
+ *   requestSessionRotation: (reason: string) => void,
+ *   connect: (hostname: string, port: number) => any,
+ *   onAttempt?: (attempt: {hostname: string, port: number, route: string, attemptNumber: number}) => void
+ * }} options
  */
 export function createBudgetedOutboundConnect({
   budget,
@@ -135,6 +156,19 @@ export function createBudgetedOutboundConnect({
  * reservation is released by startConnection's writer.write() finally block
  * when aborting/closing the socket rejects that write; queued DATA is released
  * here. Resolving the deadline always releases the queue's running slot.
+ *
+ * @param {{
+ *   streamId: number,
+ *   pending: any,
+ *   pendingConnections: Map<number, any>,
+ *   streams: Map<number, any>,
+ *   discardPendingData: (pending: any) => void,
+ *   closeStream: (streamId: number, reason: number, notifyClient?: boolean, closeSource?: string) => void,
+ *   sendClose: (streamId: number, reason: number) => void,
+ *   timeoutCloseReason: number,
+ *   maybeCloseForRotation: () => void,
+ *   onExpired?: (pending: any) => void
+ * }} options
  */
 export function expirePendingSetup({
   streamId,

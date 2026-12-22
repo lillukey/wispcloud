@@ -822,7 +822,7 @@ export default {
 
     const closeStream = (
       streamId: number,
-      reason = CLOSE_REASON.UNKNOWN,
+      reason: number = CLOSE_REASON.UNKNOWN,
       notifyClient = true,
       closeSource = "local"
     ) => {
@@ -1294,7 +1294,7 @@ export default {
 
         if (rotationDrain.isRotationRequested() || outboundConnectBudget.isExhausted()) {
           sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
-          if (!rotationRequested) requestSessionRotation("connect_budget_reached_on_new_stream");
+          if (!rotationDrain.isRotationRequested()) requestSessionRotation("connect_budget_reached_on_new_stream");
           else maybeCloseForRotation();
           return;
         }

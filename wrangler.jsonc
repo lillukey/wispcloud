@@ -8,14 +8,14 @@
     "UPSTREAM_HOST": "104.164.49.38",
     "UPSTREAM_PORT": "7693",
     "SOCKS5_FIRST_DOMAINS": ".poki.io,.poki.com,.poki-cdn.com,.discordapp.com,.discordapp.net,.discord.com,.discord.gg,.discord.media,.website-files.com,.pinimg.com,.patreon.com,.patreonusercontent.com,.medium.com,.shopify.com,.myshopify.com,.canva.com,.notion.site,.notion.so,.quizlet.com,.scratch.mit.edu,.itch.io,.jsdelivr.net,.cdnjs.cloudflare.com",
-    "ALLOWED_ORIGINS": "https://lillukey.github.io,https://streamjet.lucas0li0825.workers.dev,https://subrequest-fix-streamjet.lucas0li0825.workers.dev"
+    "ALLOWED_ORIGINS": "https://lillukey.github.io,https://streamjet.lucas0li0825.workers.dev"
   },
   "previews": {
     "vars": {
       "UPSTREAM_HOST": "104.164.49.38",
       "UPSTREAM_PORT": "7693",
       "SOCKS5_FIRST_DOMAINS": ".poki.io,.poki.com,.poki-cdn.com,.discordapp.com,.discordapp.net,.discord.com,.discord.gg,.discord.media,.website-files.com,.pinimg.com,.patreon.com,.patreonusercontent.com,.medium.com,.shopify.com,.myshopify.com,.canva.com,.notion.site,.notion.so,.quizlet.com,.scratch.mit.edu,.itch.io,.jsdelivr.net,.cdnjs.cloudflare.com",
-      "ALLOWED_ORIGINS": "https://lillukey.github.io,https://streamjet.lucas0li0825.workers.dev,https://subrequest-fix-streamjet.lucas0li0825.workers.dev"
+      "ALLOWED_ORIGINS": "https://lillukey.github.io,https://streamjet.lucas0li0825.workers.dev"
     }
   },
   "observability": {

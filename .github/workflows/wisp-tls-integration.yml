@@ -33,8 +33,14 @@ jobs:
       - name: Install WebSocket test dependency
         run: npm --prefix tests install --no-package-lock
 
-      - name: Test bounded connection queue and subrequest budget
-        run: node --test tests/connection-queue.test.mjs tests/subrequest-budget.test.mjs
+      - name: Generate Cloudflare Worker runtime types
+        run: npx --yes wrangler types
+
+      - name: Typecheck Worker
+        run: npm --prefix tests run typecheck
+
+      - name: Test bounded connection queue, budget, and rotation drain
+        run: node --test tests/connection-queue.test.mjs tests/subrequest-budget.test.mjs tests/session-rotation.test.mjs
 
       - name: Check Wisp TLS regression test syntax
         run: node --check tests/wisp-tls-smoke.mjs

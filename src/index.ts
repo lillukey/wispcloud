@@ -1,4 +1,9 @@
 import { connect } from "cloudflare:sockets"; 
+import {
+  createBudgetedOutboundConnect,
+  createSessionRotationDrain,
+  expirePendingSetup
+} from "./session-rotation.mjs";
 import { BoundedByteBudget, BoundedConnectionQueue, countUniqueStreamIds } from "./connection-queue.mjs";
 import {
   MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION,
@@ -770,8 +775,6 @@ export default {
     const pendingConnections = new Map<number, PendingConnection>();
     const outboundConnectBudget = createConnectAttemptBudget(MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION);
     const socks5FirstDomains = parseSocks5FirstDomains(env.SOCKS5_FIRST_DOMAINS);
-    let rotationRequested = false;
-    let rotationCloseStarted = false;
     const decoder = new TextDecoder();
     const pendingDataBudgetPerSession = new BoundedByteBudget(
       MAX_PENDING_DATA_BYTES_PER_SESSION
@@ -1037,7 +1040,9 @@ export default {
             }
           })();
         } catch (error) {
-          if (isTooManySubrequestsError(error) || isSubrequestBudgetExceededError(error)) {
+          const throttledFailure =
+            isTooManySubrequestsError(error) || isSubrequestBudgetExceededError(error);
+          if (throttledFailure) {
             requestSessionRotation("runtime_or_local_subrequest_limit");
           }
           if (!connectionController.signal.aborted) {
@@ -1045,17 +1050,23 @@ export default {
               "[WispCloud] Outbound stream setup failed.", {
                 destinationHost: hostname,
                 destinationPort: port,
-                error: describeConnectionError(error)
+                error: describeConnectionError(error),
+                throttledBySessionRotation: throttledFailure
               });
           }
           // Client cancellation is not a connection failure and must not echo CLOSE.
           if (connectionController.signal.aborted) {
             try { void socket?.close().catch(() => {}); } catch {}
-          } else if (entry && !entry.closed) {
-            closeStream(streamId, CLOSE_REASON.NETWORK_ERROR, true, "outbound_stream_setup_failed");
-          } else if (!entry) {
-            try { void socket?.close().catch(() => {}); } catch {}
-            sendClose(streamId, CLOSE_REASON.NETWORK_ERROR);
+          } else {
+            const failureReason = throttledFailure
+              ? CLOSE_REASON.CONNECTION_THROTTLED
+              : CLOSE_REASON.NETWORK_ERROR;
+            if (entry && !entry.closed) {
+              closeStream(streamId, failureReason, true, "outbound_stream_setup_failed");
+            } else if (!entry) {
+              try { void socket?.close().catch(() => {}); } catch {}
+              sendClose(streamId, failureReason);
+            }
           }
         } finally {
           if (pendingConnections.get(streamId) === pendingConnection) {
@@ -1099,29 +1110,27 @@ export default {
         });
         const setupTimer = setTimeout(() => {
           pending.setupTimer = undefined;
-          if (pendingConnections.get(streamId) === pending) {
-            const entry = streams.get(streamId);
-            pendingConnections.delete(streamId);
-            pending.controller.abort(new Error("Outbound connection setup timed out."));
-            discardPendingData(pending);
-
-            if (entry && !entry.closed) {
-              closeStream(streamId, CLOSE_REASON.TRANSFER_TIMEOUT, true, "connection_setup_timeout");
-            } else {
-              sendClose(streamId, CLOSE_REASON.TRANSFER_TIMEOUT);
+          expirePendingSetup({
+            streamId,
+            pending,
+            pendingConnections,
+            streams,
+            discardPendingData,
+            closeStream,
+            sendClose,
+            timeoutCloseReason: CLOSE_REASON.TRANSFER_TIMEOUT,
+            maybeCloseForRotation,
+            onExpired: expired => {
+              logEvent("warn", { ...sessionContext, streamId }, "wisp_connect_setup_timeout",
+                "[WispCloud] Outbound setup or initial DATA flush exceeded its deadline.", {
+                  destinationHost: expired.hostname,
+                  destinationPort: expired.port,
+                  setupTimeoutMs: CONNECTION_SETUP_TIMEOUT_MS
+                });
             }
-
-            logEvent("warn", { ...sessionContext, streamId }, "wisp_connect_setup_timeout",
-              "[WispCloud] Outbound setup or initial DATA flush exceeded its deadline.", {
-                destinationHost: pending.hostname,
-                destinationPort: pending.port,
-                setupTimeoutMs: CONNECTION_SETUP_TIMEOUT_MS
-              });
-          }
-          // Release the queue slot even if a runtime write promise never settles.
-          const resolve = pending.resolveSetupDeadline;
-          pending.resolveSetupDeadline = undefined;
-          resolve?.();
+          });
+          // expirePendingSetup resolves the setup deadline so the queue slot is
+          // released even if the underlying socket operation does not settle.
         }, CONNECTION_SETUP_TIMEOUT_MS);
         pending.setupTimer = setupTimer;
 
@@ -1155,23 +1164,41 @@ export default {
       }
     });
 
-    function maybeCloseForRotation(): void {
-      if (
-        !rotationRequested ||
-        rotationCloseStarted ||
-        pendingConnections.size > 0 ||
-        streams.size > 0
-      ) return;
-
-      rotationCloseStarted = true;
-      logEvent("info", sessionContext, "wisp_session_rotation_drained",
-        "[WispCloud] Active streams drained; closing the Wisp session for rotation.", {
-          connectAttempts: outboundConnectBudget.attempts,
-          connectAttemptLimit: MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION
-        });
-      if (server.readyState === WebSocket.OPEN) {
+    const rotationDrain = createSessionRotationDrain({
+      connectionQueue,
+      pendingConnections,
+      streams,
+      clearPendingSetupDeadline,
+      discardPendingData,
+      sendClose,
+      throttledCloseReason: CLOSE_REASON.CONNECTION_THROTTLED,
+      onRequested: details => {
+        logEvent("warn", sessionContext, "wisp_session_rotation_requested",
+          "[WispCloud] Outbound connect budget reached; draining this Wisp session.", {
+            ...details,
+            connectAttempts: outboundConnectBudget.attempts,
+            connectAttemptLimit: MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION
+          });
+      },
+      onQueuedRejected: details => {
+        logEvent("info", { ...sessionContext, streamId: details.streamId },
+          "wisp_pending_connect_rejected_for_rotation",
+          "[WispCloud] Queued connection rejected while rotating the Wisp session.", {
+            bufferedPacketsDiscarded: details.bufferedPackets,
+            bufferedBytesDiscarded: details.bufferedBytes
+          });
+      },
+      onDrained: () => {
+        logEvent("info", sessionContext, "wisp_session_rotation_drained",
+          "[WispCloud] Active streams drained; closing the Wisp session for rotation.", {
+            connectAttempts: outboundConnectBudget.attempts,
+            connectAttemptLimit: MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION
+          });
+      },
+      closeWebSocket: (code, reason) => {
+        if (server.readyState !== WebSocket.OPEN) return;
         try {
-          server.close(1012, "Wisp session rotation");
+          server.close(code, reason);
         } catch (error) {
           logEvent("warn", sessionContext, "wisp_session_rotation_close_failed",
             "[WispCloud] Could not send the graceful session-rotation close.", {
@@ -1179,77 +1206,32 @@ export default {
             });
         }
       }
+    });
+
+    function maybeCloseForRotation(): void {
+      rotationDrain.maybeCloseForRotation();
     }
 
     function requestSessionRotation(reason: string): void {
-      if (!rotationRequested) {
-        rotationRequested = true;
-        logEvent("warn", sessionContext, "wisp_session_rotation_requested",
-          "[WispCloud] Outbound connect budget reached; draining this Wisp session.", {
-            reason,
-            connectAttempts: outboundConnectBudget.attempts,
-            connectAttemptLimit: MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION,
-            activeStreams: streams.size,
-            pendingConnections: pendingConnections.size,
-            connectingSockets: connectionQueue.runningCount,
-            queuedConnections: connectionQueue.queuedCount
-          });
-
-        // Stop queued work first, then explicitly close/abort every setup that
-        // had already been admitted. Established streams remain alive to drain.
-        connectionQueue.close();
-        const rotationError = new Error("Wisp session is rotating after its outbound connect budget was reached.");
-        for (const [streamId, pending] of Array.from(pendingConnections.entries())) {
-          pendingConnections.delete(streamId);
-          clearPendingSetupDeadline(pending);
-          const bufferedPackets = pending.queuedData.length;
-          const bufferedBytes = pending.queuedDataBytes;
-          discardPendingData(pending);
-          pending.controller.abort(rotationError);
-
-          const entry = streams.get(streamId);
-          if (entry && !entry.closed) {
-            closeStream(streamId, CLOSE_REASON.CONNECTION_THROTTLED, true, "session_rotation_pending_setup");
-          } else {
-            sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
-          }
-          logEvent("info", { ...sessionContext, streamId }, "wisp_pending_connect_rejected_for_rotation",
-            "[WispCloud] Pending setup was rejected while rotating the Wisp session.", {
-              bufferedPacketsDiscarded: bufferedPackets,
-              bufferedBytesDiscarded: bufferedBytes
-            });
-        }
-      }
-      maybeCloseForRotation();
+      rotationDrain.requestSessionRotation(reason);
     }
 
-    const connectOutbound: OutboundConnect = (hostname, port, route) => {
-      if (rotationRequested || !outboundConnectBudget.tryConsume()) {
-        requestSessionRotation("outbound_connect_budget_exhausted");
-        const error = new Error("Wisp outbound connect-attempt budget exhausted.");
-        error.name = "SubrequestBudgetExceededError";
-        throw error;
+    const connectOutbound: OutboundConnect = createBudgetedOutboundConnect({
+      budget: outboundConnectBudget,
+      isRotationRequested: () => rotationDrain.isRotationRequested(),
+      requestSessionRotation,
+      connect: (hostname, port) => connect({ hostname, port }),
+      onAttempt: ({ hostname, port, route, attemptNumber }) => {
+        logEvent("info", sessionContext, "wisp_outbound_connect_attempt",
+          "[WispCloud] Starting a tracked outbound connect() attempt.", {
+            destinationHost: hostname,
+            destinationPort: port,
+            route,
+            attemptNumber,
+            connectAttemptLimit: MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION
+          });
       }
-
-      const attemptNumber = outboundConnectBudget.attempts;
-      logEvent("info", sessionContext, "wisp_outbound_connect_attempt",
-        "[WispCloud] Starting a tracked outbound connect() attempt.", {
-          destinationHost: hostname,
-          destinationPort: port,
-          route,
-          attemptNumber,
-          connectAttemptLimit: MAX_OUTBOUND_CONNECT_ATTEMPTS_PER_SESSION
-        });
-
-      try {
-        return connect({ hostname, port });
-      } catch (error) {
-        if (isTooManySubrequestsError(error)) {
-          requestSessionRotation("runtime_too_many_subrequests");
-        }
-        throw error;
-      }
-    };
+    });
 
     server.addEventListener("message", async (event: MessageEvent) => {
       if (!(event.data instanceof ArrayBuffer)) return;
@@ -1310,7 +1292,7 @@ export default {
           return;
         }
 
-        if (rotationRequested || outboundConnectBudget.isExhausted()) {
+        if (rotationDrain.isRotationRequested() || outboundConnectBudget.isExhausted()) {
           sendClose(streamId, CLOSE_REASON.CONNECTION_THROTTLED);
           if (!rotationRequested) requestSessionRotation("connect_budget_reached_on_new_stream");
           else maybeCloseForRotation();

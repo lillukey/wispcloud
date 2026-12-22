@@ -2,12 +2,12 @@ name: Wisp connection and TLS regressions
 
 on:
   push:
-    branches: [main, fix]
+    branches: [main, fix, "fix-*", "fix/**"]
     paths:
       - "src/**"
       - "tests/**"
-      - ".github/workflows/wisp-tls-integration.yml"
       - "wrangler.jsonc"
+      - ".github/workflows/wisp-tls-integration.yml"
   workflow_dispatch:
 
 permissions:
@@ -33,8 +33,14 @@ jobs:
       - name: Install WebSocket test dependency
         run: npm --prefix tests install --no-package-lock
 
-      - name: Test bounded connection queue
-        run: node --test tests/connection-queue.test.mjs
+      - name: Generate Cloudflare Worker runtime types
+        run: npx --yes wrangler types
+
+      - name: Typecheck Worker
+        run: npm --prefix tests run typecheck
+
+      - name: Test bounded connection queue, budget, and rotation drain
+        run: node --test tests/connection-queue.test.mjs tests/subrequest-budget.test.mjs tests/session-rotation.test.mjs
 
       - name: Check Wisp TLS regression test syntax
         run: node --check tests/wisp-tls-smoke.mjs
@@ -46,8 +52,8 @@ jobs:
       # Main-branch live tests target production (or WISP_LIVE_URL) and wait
       # for the exact source build ID before opening a Wisp session.
       - name: Test TLS and multi-domain burst through Wisp
-        if: ${{ github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/fix' && vars.WISP_FIX_PREVIEW_URL != '') }}
+        if: ${{ github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/heads/fix') && vars.WISP_FIX_PREVIEW_URL != '') }}
         env:
           WISP_URL: ${{ github.ref == 'refs/heads/main' && (vars.WISP_LIVE_URL || 'wss://wispcloud.lucas0li0825.workers.dev/') || vars.WISP_FIX_PREVIEW_URL }}
-          EXPECTED_BUILD_ID: ${{ github.ref == 'refs/heads/main' && (vars.WISP_LIVE_BUILD_ID || '2026-12-20-wisp-queue-v2') || (vars.WISP_FIX_PREVIEW_BUILD_ID || '2026-12-20-wisp-queue-v2') }}
+          EXPECTED_BUILD_ID: ${{ github.ref == 'refs/heads/main' && (vars.WISP_LIVE_BUILD_ID || '2026-12-20-wisp-subrequest-rotation-v1') || (vars.WISP_FIX_PREVIEW_BUILD_ID || '2026-12-20-wisp-subrequest-rotation-v1') }}
         run: node tests/wisp-tls-smoke.mjs

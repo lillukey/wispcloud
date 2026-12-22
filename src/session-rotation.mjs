@@ -122,11 +122,18 @@ export function createBudgetedOutboundConnect({
   onAttempt = () => {}
 }) {
   return (hostname, port, route) => {
-    if (isRotationRequested() || !budget.tryConsume()) {
-      requestSessionRotation("outbound_connect_budget_exhausted");
+    const createBudgetError = () => {
       const error = new Error("Wisp outbound connect-attempt budget exhausted.");
       error.name = "SubrequestBudgetExceededError";
-      throw error;
+      return error;
+    };
+
+    // Once rotation has started, reject without invoking the rotation callback
+    // again. If the counter was exhausted independently, request rotation once.
+    if (isRotationRequested()) throw createBudgetError();
+    if (!budget.tryConsume()) {
+      requestSessionRotation("outbound_connect_budget_exhausted");
+      throw createBudgetError();
     }
 
     const attemptNumber = budget.attempts;
